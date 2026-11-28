@@ -31,7 +31,7 @@ In addition to the stock multimeter, oscilloscope, and signal generator function
 - **Modern interface** for every screen: a flat dark theme with rounded cards, anti-aliased Inter type, Lucide-style icons, proper unit symbols (Ω, µ, °C) and one colour per tool. See [Interface](#interface).
 - **Multimeter screen** with a large reading, a bar graph against the meter's current range (centred on zero in REL mode), a MIN / AVG / MAX row, and a dedicated live-wire card.
 - **Improved oscilloscope controls** with channel menus, trigger setup, move/cursor/measurement menus, rolling display, and clearer scale/readout handling.
-- **FPGA hardware trigger on <HW4:** AUTO, NORM and SINGLE use the legacy FPGA ring buffer at up to 50 MS/s. HW4 retains its software trigger.
+- **Oscilloscope hardware trigger:** On hardware revisions below 4.0 (`<HW4`), AUTO, NORM and SINGLE use the FPGA hardware trigger at up to 50 MS/s. HW4 still uses the software trigger; hardware triggering on HW4 needs testing.
 - **Free-running acquisition:** press **TRIGGER**, then use **Up/Down** on **Mode** to select **FREE**. Unlike AUTO, FREE shows each finished acquisition without waiting for an edge. Switching back restores the previous source, edge and level. **Play** starts or holds acquisition without changing the selected trigger or cursor setting.
 - **Oscilloscope baseline calibration:** disconnect the signal and short each selected probe tip to its own ground. Hold `AUTO` in the scope to calibrate all nine voltage ranges on both channels, or open a channel menu first to calibrate only that channel. `MENU` cancels without replacing the previous calibration. This sets zero, not gain.
 - **Runtime USB mass storage** while the device is running.

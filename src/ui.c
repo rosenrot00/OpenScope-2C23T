@@ -493,6 +493,9 @@ enum {
     H_BODY = 174,
     Y_SOFT = 201,
     H_SOFT = 39,
+    SCOPE_SOFTKEY_TOP = Y_SOFT - 4,
+    SCOPE_PILL_H = 17,
+    SCOPE_MEASURE_ROW_H = SCOPE_PILL_H + 1,
     CHROME_IDLE_MS = 2200,
     SOFTKEY_FLASH_MS = 1400,
     SCOPE_CHANNEL_MENU_MS = 5000,
@@ -3188,6 +3191,10 @@ static void draw_scope_move_param_row(uint16_t x, uint16_t y) {
                          ui.scope_move_sel == SCOPE_MOVE_SEL_ZERO);
 }
 
+static uint8_t softkeys_visible(void) {
+    return !ui.chrome_visible && (ui.softkeys_ms || scope_any_menu_open());
+}
+
 static void draw_softkeys(void) {
     uint16_t accent = mode_accent();
     if (ui.mode == UI_MODE_DMM) {
@@ -3200,7 +3207,7 @@ static void draw_softkeys(void) {
         return;
     }
     if (ui.mode == UI_MODE_SCOPE) {
-        lcd_rect(0, (uint16_t)(Y_SOFT - 4u), LCD_WIDTH, (uint16_t)(H_SOFT + 4u), D_BG);
+        lcd_rect(0, SCOPE_SOFTKEY_TOP, LCD_WIDTH, LCD_HEIGHT - SCOPE_SOFTKEY_TOP, D_BG);
         if (ui.scope_move_mode) {
             draw_scope_move_param_row(UI_PARAM_ROW_X, (uint16_t)(Y_SOFT + 4u));
         } else if (ui.scope_cursor_menu) {
@@ -5709,7 +5716,7 @@ static void scope_draw_pill(int16_t x, uint16_t y, const char *label, const char
                             uint16_t fill, uint16_t label_fg, uint16_t value_fg, uint16_t under) {
     uint16_t w = scope_pill_width(label, value);
     int16_t tx = (int16_t)(x + 7);
-    gfx_round_rect((uint16_t)x, y, w, 17, 8, fill, under);
+    gfx_round_rect((uint16_t)x, y, w, SCOPE_PILL_H, 8, fill, under);
     if (label) {
         tx = gfx_text(tx, (int16_t)(y + 3u), &font_small, label, label_fg, fill);
         tx = (int16_t)(tx + 5);
@@ -5851,15 +5858,15 @@ static uint8_t scope_measure_enabled_count(uint8_t ch) {
     return count;
 }
 
+static uint16_t scope_measure_first_y(uint16_t bottom, unsigned rows) {
+    if (softkeys_visible() && bottom > SCOPE_SOFTKEY_TOP) bottom = SCOPE_SOFTKEY_TOP;
+    return (uint16_t)(bottom - 3u - SCOPE_PILL_H - (rows - 1u) * SCOPE_MEASURE_ROW_H);
+}
+
 static void draw_scope_measure_readout(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t gh, uint16_t bg) {
-    enum {
-        ROW_H = 18,
-        BOTTOM_PAD = 20,
-    };
     uint16_t mid = (uint16_t)(gx + gw / 2u);
     uint16_t ch1_right = mid > 4u ? (uint16_t)(mid - 4u) : mid;
     uint16_t ch2_left = (uint16_t)(mid + 4u);
-    uint16_t bottom_y = (uint16_t)(gy + gh - BOTTOM_PAD);
 
     if (!scope_measure_visible || !scope_frame_valid) {
         return;
@@ -5875,7 +5882,7 @@ static void draw_scope_measure_readout(uint16_t gx, uint16_t gy, uint16_t gw, ui
         if (!count) {
             continue;
         }
-        y = (uint16_t)(bottom_y - (uint16_t)(count - 1u) * ROW_H);
+        y = scope_measure_first_y(gy + gh, count);
         for (uint8_t measure = 0; measure < SCOPE_MEASURE_COUNT; ++measure) {
             if (!scope_measure_enabled_for(ch, measure)) {
                 continue;
@@ -5885,7 +5892,7 @@ static void draw_scope_measure_readout(uint16_t gx, uint16_t gy, uint16_t gw, ui
             } else {
                 draw_scope_measure_text(ch2_left, (uint16_t)(gx + gw), y, measure, ch, C_CH2, bg, 1);
             }
-            y = (uint16_t)(y + ROW_H);
+            y += SCOPE_MEASURE_ROW_H;
         }
     }
 }
@@ -6495,7 +6502,7 @@ static void roll_prepare_damage(void) {
         for (uint8_t ch = 0; ch < 2; ++ch) {
             unsigned rows = scope_measure_enabled_count(ch);
             if (!rows) continue;
-            int y = PLOT_Y + PLOT_H - 20 - (rows - 1) * 18;
+            int y = scope_measure_first_y(PLOT_Y + PLOT_H, rows);
             for (uint8_t m = 0; m < SCOPE_MEASURE_COUNT; ++m) {
                 if (!scope_measure_enabled_for(ch, m)) continue;
                 char value[12];
@@ -6503,9 +6510,9 @@ static void roll_prepare_damage(void) {
                 if (!ui_text_equal(value, roll_painted.value[ch][m])) {
                     ui_text_copy(roll_painted.value[ch][m], value, sizeof(value));
                     roll_include(ch ? LCD_WIDTH / 2 : PLOT_X, y,
-                                 ch ? PLOT_X + PLOT_W - 1 : LCD_WIDTH / 2, y + 16);
+                                 ch ? PLOT_X + PLOT_W - 1 : LCD_WIDTH / 2, y + SCOPE_PILL_H - 1);
                 }
-                y += 18;
+                y += SCOPE_MEASURE_ROW_H;
             }
         }
     }
@@ -7873,7 +7880,7 @@ static void ui_render_dispatch(void *ctx) {
         ui_draw_full_scene();
     }
     draw_scope_calibration_overlay();
-    if (!ui.chrome_visible && (ui.softkeys_ms || scope_any_menu_open())) {
+    if (softkeys_visible()) {
         draw_softkeys();
     }
     draw_fw_update_overlay((!ui.chrome_visible && ui.mode == UI_MODE_SCOPE) ? RGB565(4, 8, 11) : C_BG);

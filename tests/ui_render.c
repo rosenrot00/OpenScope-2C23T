@@ -452,6 +452,38 @@ static void test_roll_damage(void) {
     assert(roll_damage.x0 == roll_x(0) && roll_damage.x1 == roll_x(1));
 }
 
+static void assert_measure_pill_rows(unsigned ch, unsigned top) {
+    uint16_t fill = scope_tint(ch ? C_CH2 : C_CH1, D_PLOT);
+    for (unsigned y = top; y < top + 17; ++y) {
+        unsigned filled = 0;
+        for (unsigned x = ch * (LCD_WIDTH / 2); x < (ch + 1) * (LCD_WIDTH / 2); ++x)
+            filled += frame_buffer[y * LCD_WIDTH + x] == fill;
+        assert(filled > 0);
+    }
+}
+
+static void test_scope_measure_softkey_layout(void) {
+    ui.mode = UI_MODE_SCOPE;
+    ui.overlay = UI_OVERLAY_NONE;
+    ui.chrome_visible = ui.softkeys_ms = 0;
+    scope_clear_menus();
+    scope_frame_valid = scope_measure_visible = scope_ch_enabled[0] = scope_ch_enabled[1] = 1;
+    scope_measure_param = SCOPE_MEASURE_FREQ;
+    scope_measure_mask[0] = scope_measure_bit(SCOPE_MEASURE_VRMS);
+    scope_measure_mask[1] = 0;
+    scope_toggle_measure_for_channel(0);
+    scope_toggle_measure_for_channel(1);
+    for (unsigned state = 0; state < 4; ++state) {
+        ui.scope_measure_menu = state == 1;
+        ui.softkeys_ms = state == 2 ? 100 : 0;
+        render(UI_RENDER_SCOPE_FRAME);
+        unsigned y = (state == 1 || state == 2) ? 177 : 198;
+        assert_measure_pill_rows(0, y - 18); // Vrms stays above Freq.
+        assert_measure_pill_rows(0, y);
+        assert_measure_pill_rows(1, y);
+    }
+}
+
 int main(void) {
     test_low_current_bar();
     test_bar_ratios();
@@ -465,6 +497,7 @@ int main(void) {
     test_scope_trace_columns();
     test_dense_trace();
     test_roll_damage();
+    test_scope_measure_softkey_layout();
     printf("UI rendering: bars, headers, trigger, roll pixel equivalence and dirty coverage passed (HW4=%d)\n", HW_TARGET_HW40);
     return 0;
 }
