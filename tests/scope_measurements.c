@@ -190,7 +190,8 @@ static void test_hardware_timing(void) {
     setup();
     for (uint8_t tb = 0; tb < SCOPE_TIMEBASE_COUNT; ++tb) {
         ui.scope_timebase = tb;
-        assert(scope_slow_roll_active() == (tb >= (HW_TARGET_HW40 ? 21 : 18)));
+        assert(scope_slow_roll_active() == (scope_timebase_unit_ns[tb] >=
+                                            (HW_TARGET_HW40 ? 10000000u : 5000000u)));
         uint32_t tick = HW_TARGET_HW40 ? 20u : 25u;
         uint8_t dense = !HW_TARGET_HW40 && tb >= 15u && tb <= 17u;
         uint32_t span = (dense ? 209715200u : 52428800u) / scope_timebase_unit_ns[tb];
@@ -231,16 +232,16 @@ static void test_hardware_timing(void) {
     fpga_adc_tick_ns = saved_tick;
 #endif
 #if HW_TARGET_HW40
-    // Truncated spans 10, 5 and 2 stretch the HW4 50MS, 100MS and 200MS captures.
+    // Last HW4 block span, followed by the first two timer timebases.
     ui.scope_timebase = 18;
     assert(scope_sample_period_ns() == 2097152u);
     assert(scope_visible_sample_count() == 286u);
     ui.scope_timebase = 19;
-    assert(scope_sample_period_ns() == 4194304u);
-    assert(scope_visible_sample_count() == 286u);
+    assert(scope_sample_period_ns() == 4000000u);
+    assert(scope_visible_sample_count() == 300u);
     ui.scope_timebase = 20;
-    assert(scope_sample_period_ns() == 10485760u);
-    assert(scope_visible_sample_count() == 229u);
+    assert(scope_sample_period_ns() == 8000000u);
+    assert(scope_visible_sample_count() == 300u);
 #endif
 }
 
@@ -265,10 +266,13 @@ static void test_frequency(void) {
 #if HW_TARGET_HW40
     // A 1 Hz square wave at 200MS spans five divisions of real time.
     ui.scope_timebase = 20;
-    fill_square(95, 48, 96, 160);
-    float hz = scope_estimate_freq_hz_window(0, 2, 2046, 96, 160);
+    scope_slow_roll_count = SCOPE_SLOW_ROLL_MAX_POINTS;
+    for (unsigned i = 0; i < scope_slow_roll_count; ++i)
+        scope_slow_roll_raw[0][i] = i % 125 < 62 ? 160 : 96;
+    scope_slow_roll_update_stats();
+    float hz = scope_filtered_freq_hz(0);
     assert(hz > 0.99f && hz < 1.01f);
-    assert(scope_visible_sample_count() * 5u / 12u == 95u);
+    assert(scope_visible_sample_count() * 5u / 12u == 125u);
 #endif
     ui.scope_timebase = 15;
     // CH2 rings at the midpoint on the way down; CH1 and the real period are unchanged.
@@ -939,7 +943,7 @@ static void test_roll_frequencies(void) {
     setup();
     ui.scope_timebase = SCOPE_SLOW_ROLL_TIMEBASE_START;
     scope_slow_roll_count = SCOPE_SLOW_ROLL_MAX_POINTS;
-    uint32_t hz = HW_TARGET_HW40 ? 1u : 10u;
+    uint32_t hz = HW_TARGET_HW40 ? 5u : 10u;
     for (unsigned i = 0; i < scope_slow_roll_count; ++i) {
         scope_slow_roll_raw[0][i] = (i % 50 < 25) ? 130 : 180;
         scope_slow_roll_raw[1][i] = (i % 25 < 12) ? 145 : 212;
@@ -972,15 +976,27 @@ static void test_roll_frequencies(void) {
     assert(!scope_filtered_freq_hz(0) && !scope_filtered_freq_hz(1));
 }
 
-int main(void) {
+static void test_roll_transitions(void) {
     setup();
     ui.scope_display = SCOPE_DISPLAY_YT;
     ui.scope_timebase = SCOPE_SLOW_ROLL_TIMEBASE_START - 1u;
     timer_starts = 0;
     scope_step_timebase(1);
     assert(configured_timer_roll && timer_starts == 1);
+    assert(configured_timebase == ui.scope_timebase);
+    assert(scope_sample_period_ns() == (HW_TARGET_HW40 ? 4000000u : 2000000u));
+    scope_step_timebase(1);
+    assert(configured_timer_roll && timer_starts == 2);
+    assert(scope_sample_period_ns() == (HW_TARGET_HW40 ? 8000000u : 4000000u));
     scope_step_timebase(-1);
-    assert(!configured_timer_roll && timer_starts == 1);
+    assert(configured_timer_roll && timer_starts == 3);
+    scope_step_timebase(-1);
+    assert(!configured_timer_roll && timer_starts == 3);
+    assert(scope_timebase_unit_ns[configured_timebase] == (HW_TARGET_HW40 ? 5000000u : 2000000u));
+}
+
+int main(void) {
+    test_roll_transitions();
     scope_trace_line(0, -20, 100, -10, 0, 50, 0xabcd);
     scope_trace_line(0, 51, 100, 60, 0, 50, 0xabcd);
     assert(!clipped_lines);

@@ -107,7 +107,7 @@ HOST_TEST_BINS := $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloa
                   $(BUILD_ROOT)/tests/fpga_timing-old $(BUILD_ROOT)/tests/fpga_timing-hw4 \
                   $(BUILD_ROOT)/tests/fpga_timing-hw4-stockread \
                   $(BUILD_ROOT)/tests/ui_render-old $(BUILD_ROOT)/tests/ui_render-hw4 \
-                  $(BUILD_ROOT)/tests/gfx $(BUILD_ROOT)/tests/lcd-roll $(BUILD_ROOT)/tests/lcd-quiet $(BUILD_ROOT)/tests/runtime-timing \
+                  $(BUILD_ROOT)/tests/gfx $(BUILD_ROOT)/tests/lcd-roll $(BUILD_ROOT)/tests/lcd-quiet $(BUILD_ROOT)/tests/runtime-timing $(BUILD_ROOT)/tests/runtime-timing-hw4 \
                   $(BUILD_ROOT)/tests/keys-old $(BUILD_ROOT)/tests/keys-hw4 \
                   $(BUILD_ROOT)/tests/fw_update-old $(BUILD_ROOT)/tests/fw_update-hw4 \
                   $(BUILD_ROOT)/tests/w25q-old $(BUILD_ROOT)/tests/w25q-hw4
@@ -160,6 +160,7 @@ test: $(HOST_TEST_BINS) $(BUILD_ROOT)/tests/ring-trigger $(BUILD_ROOT)/tests/fpg
 	$(BUILD_ROOT)/tests/lcd-roll
 	$(BUILD_ROOT)/tests/lcd-quiet
 	$(BUILD_ROOT)/tests/runtime-timing
+	$(BUILD_ROOT)/tests/runtime-timing-hw4
 	$(BUILD_ROOT)/tests/keys-old
 	$(BUILD_ROOT)/tests/keys-hw4
 	$(BUILD_ROOT)/tests/w25q-old
@@ -217,9 +218,9 @@ $(BUILD_ROOT)/tests/keys-old $(BUILD_ROOT)/tests/keys-hw4: tests/keys.c src/boar
 	@mkdir -p $(@D)
 	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=$(if $(filter %-hw4,$@),1,0) $< $(HOST_TEST_LINK) -o $@
 
-$(BUILD_ROOT)/tests/runtime-timing: tests/runtime_timing.c src/scope.c src/key_timing.h src/elapsed_clock.h
+$(BUILD_ROOT)/tests/runtime-timing $(BUILD_ROOT)/tests/runtime-timing-hw4: tests/runtime_timing.c src/scope.c src/key_timing.h src/elapsed_clock.h
 	@mkdir -p $(@D)
-	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=0 -DSCOPE_HW_CAPTURE=1 $< $(HOST_TEST_LINK) -o $@
+	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=$(if $(filter %-hw4,$@),1,0) -DSCOPE_HW_CAPTURE=1 $< $(HOST_TEST_LINK) -o $@
 
 $(BUILD_ROOT)/tests/ring-trigger: tests/ring_trigger.c tests/scope_measurements.c src/ui.c src/scope.h
 	@mkdir -p $(@D)

@@ -36,6 +36,18 @@ static void test_snapshot(void) {
 
 int main(void) {
     test_snapshot();
+#if HW_TARGET_HW40
+    // Stock 2.1.0, configure_timebase_sampling (0x080092B8).
+    for (unsigned tb = 0; tb < SCOPE_TIMEBASE_COUNT; ++tb) {
+        uint32_t unit = scope_timebase_unit_ns[tb];
+        uint32_t expected = unit >= 10000000u ? 0x80000u : 52428800u / unit;
+        if (expected > 0x100000u) expected = 0x100000u;
+        assert(scope_span_for_timebase(tb) == expected);
+    }
+    assert(scope_span_for_timebase(18) == 10u);       // 50 ms/div: block
+    assert(scope_span_for_timebase(19) == 0x80000u);  // 100 ms/div: timer
+    assert(scope_span_for_timebase(20) == 0x80000u && scope_roll_sample_ms(20) == 8u);
+#endif
     assert(scope_roll_sample_ms(18) == 2 && scope_roll_sample_ms(19) == 4);
     assert(scope_roll_sample_ms(21) == 20 && scope_roll_sample_ms(25) == 400);
     for (uint32_t rate = 192000; rate <= 240000; rate += 48000) {
