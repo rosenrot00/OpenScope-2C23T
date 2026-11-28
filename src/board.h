@@ -33,8 +33,12 @@ void gpio_config_mask(uint32_t base, uint16_t mask, uint8_t cfg);
 void load_counter_init(void);
 uint32_t load_counter_read(void);
 uint32_t load_counter_elapsed(uint32_t start, uint32_t end);
-// Free-running 32-bit processor cycles, independent of the SysTick load meter.
+// DWT for short active intervals; TMR2 for elapsed time across shallow sleep.
 uint32_t board_cycle_counter_read(void);
+uint32_t board_wall_cycles(void);
+void board_idle_wait(void);
+// Main context only; includes time spent rendering and servicing USB.
+uint32_t board_millis(void);
 
 void board_init(void);
 void power_key_exti_init(void);
@@ -62,4 +66,5 @@ uint8_t battery_is_charging(void);
 
 void input_init(void);
 uint32_t input_read_keys(void);
-uint32_t input_pressed_events(void);
+uint32_t input_take_event(void);
+uint8_t input_event_pending(void);

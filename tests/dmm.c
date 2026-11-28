@@ -194,6 +194,10 @@ static void test_status_and_rejected_frames(void) {
     uint8_t baud = dmm_baud_index;
     dmm_tick(3000);
     assert(dmm_baud_index == baud && dmm_retry_ms == 0);
+    dmm_baud_locked = 0;
+    dmm_tick(37);
+    dmm_tick(DMM_BAUD_RETRY_MS - 38u);
+    assert(dmm_baud_index == baud && dmm_retry_ms == DMM_BAUD_RETRY_MS - 1u);
     dmm_started = dmm_powered = 0;
     setup(1);
     make_frame("1234", 2, 0, 0, 2, frame);

@@ -8,8 +8,40 @@ static struct { uint32_t address; uint32_t value; } registers[32];
 static unsigned register_count;
 static uint8_t transmitted[32];
 static unsigned transmitted_count;
+#if !HW_TARGET_HW40
+static unsigned record_arm, arm_edges, refuse_starts, ready_checks;
+static unsigned record_read, read_events;
+static struct { uint32_t pins, cs, tick; } read_log[16];
+static uint32_t cycles, arm_at[4], arm_pins[4];
+
+uint32_t board_cycle_counter_read(void) { return cycles++; }
+
+#endif
+#if HW_TARGET_HW40
+static unsigned reading, rx_bytes, read_edges, counter_accesses;
+static uint32_t fake_count, fake_data;
+#endif
 
 static volatile uint32_t *mock_register(uint32_t address) {
+#if HW_TARGET_HW40
+    if (address == TMR7_BASE + 0x24u) {
+        assert(reading);
+        ++counter_accesses;
+        ++fake_count; // A tick elapsed by the first read after clearing CNT.
+        return &fake_count;
+    }
+    if (reading && address == GPIOC_BASE + 8u) {
+        assert(read_edges == 2u * (rx_bytes + 1u));
+#if HW4_PB3_STOCK_READ
+        assert(counter_accesses == 4u * (rx_bytes + 1u));
+#else
+        assert(!counter_accesses);
+#endif
+        fake_data = (rx_bytes ^ (rx_bytes >> 8)) | 0xfe00u;
+        ++rx_bytes;
+        return &fake_data;
+    }
+#endif
     for (unsigned i = 0; i < register_count; ++i) {
         if (registers[i].address == address) return &registers[i].value;
     }
@@ -21,22 +53,66 @@ static volatile uint32_t *mock_register(uint32_t address) {
 #undef REG32
 #define REG32(address) (*mock_register(address))
 
+#if !HW_TARGET_HW40
+static void observe_arm(uint32_t base) {
+    if (record_read) {
+        assert(read_events < sizeof(read_log) / sizeof(read_log[0]));
+        read_log[read_events].pins = GPIO_ODR(GPIOC_BASE) & 7u;
+        read_log[read_events].cs = !!(GPIO_ODR(GPIOA_BASE) & (1u << 15));
+        read_log[read_events++].tick = cycles;
+    }
+    if (!record_arm) return;
+    assert(base == GPIOC_BASE && arm_edges < 4);
+    arm_pins[arm_edges] = GPIO_ODR(GPIOC_BASE);
+    arm_at[arm_edges++] = cycles;
+}
+#endif
+
 static void mock_gpio_set(uint32_t base, uint32_t mask) {
     GPIO_ODR(base) |= mask;
 #if HW_TARGET_HW40
     if (base == GPIOB_BASE && mask == (1u << 3)) {
+        if (reading) {
+            assert(read_edges++ == 2u * rx_bytes + 1u);
+#if HW4_PB3_STOCK_READ
+            assert(counter_accesses == 4u * rx_bytes + 2u);
+#endif
+            return;
+        }
         assert(transmitted_count < sizeof(transmitted));
         transmitted[transmitted_count++] = (uint8_t)GPIO_ODR(GPIOC_BASE);
     }
 #else
+    observe_arm(base);
     if (base == GPIOA_BASE && mask == (1u << 15)) {
         assert(transmitted_count < sizeof(transmitted));
         transmitted[transmitted_count++] = (uint8_t)SPI_DT(SPI3_BASE);
     }
 #endif
 }
-static void mock_gpio_clear(uint32_t base, uint32_t mask) { GPIO_ODR(base) &= ~mask; }
-static uint32_t mock_gpio_read(uint32_t base, uint32_t mask) { return GPIO_IDR(base) & mask; }
+static void mock_gpio_clear(uint32_t base, uint32_t mask) {
+#if HW_TARGET_HW40
+    if (reading && base == GPIOB_BASE && mask == (1u << 3))
+        assert(read_edges++ == 2u * rx_bytes);
+#endif
+    GPIO_ODR(base) &= ~mask;
+#if !HW_TARGET_HW40
+    observe_arm(base);
+#endif
+}
+static uint32_t mock_gpio_read(uint32_t base, uint32_t mask) {
+#if !HW_TARGET_HW40
+    if (base == GPIOC_BASE && mask == 8u) {
+        assert((GPIO_ODR(base) & 5u) == 0);
+        ++ready_checks;
+        if (refuse_starts) {
+            --refuse_starts;
+            return mask;
+        }
+    }
+#endif
+    return GPIO_IDR(base) & mask;
+}
 #define gpio_set mock_gpio_set
 #define gpio_clear mock_gpio_clear
 #define gpio_read mock_gpio_read
@@ -95,7 +171,65 @@ static void test_roll_clock(void) {
 
 int main(void) {
     test_roll_clock();
+#if HW_TARGET_HW40
+#if HW4_PB3_STOCK_READ
+    fpga_hw4_read_timer_init();
+    assert((RCC_APB1ENR & (1u << 5)) && TMR_PR(TMR7_BASE) == 65535u &&
+           TMR_PSC(TMR7_BASE) == 239u && TMR_CTRL1(TMR7_BASE) == 1u && !TMR_IDEN(TMR7_BASE));
+#endif
+    uint8_t frame[FPGA_SCOPE_BUFFER_BYTES];
+    reading = 1;
+    assert(fpga_capture_read(frame, sizeof(frame)));
+    reading = 0;
+    assert(rx_bytes == sizeof(frame));
+    for (unsigned i = 0; i < sizeof(frame); ++i)
+        assert(frame[i] == (uint8_t)(i ^ (i >> 8)));
+#endif
 #if !HW_TARGET_HW40
+    for (unsigned mhz = 192u; mhz <= 240u; mhz += 48u) {
+        // The read selector PC1 stays high while PC0 qualifies the PC2 pulse.
+        GPIO_ODR(GPIOC_BASE) = 2u;
+        cycles = UINT32_MAX - 50u;
+        roll_strobe_cycles = mhz;
+        arm_edges = 0;
+        record_arm = 1;
+        fpga_legacy_roll_arm();
+        record_arm = 0;
+        assert(arm_edges == 4 && arm_pins[0] == 3 && arm_pins[1] == 7 &&
+               arm_pins[2] == 3 && arm_pins[3] == 2);
+        for (unsigned i = 1; i < 4; ++i) assert(arm_at[i] - arm_at[i-1] >= mhz);
+    }
+    refuse_starts = 2;
+    ready_checks = 0;
+    fpga_legacy_roll_arm();
+    assert(roll_capture_armed && ready_checks == 3);
+    refuse_starts = 100;
+    ready_checks = 0;
+    fpga_legacy_roll_arm();
+    assert(!roll_capture_armed && ready_checks == 8);
+    uint8_t unmodified[2] = {23, 42};
+    refuse_starts = 0;
+    assert(!fpga_capture_read_slow_point(unmodified));
+    assert(roll_capture_armed && unmodified[0] == 23 && unmodified[1] == 42);
+    GPIO_ODR(GPIOA_BASE) = 1u << 15;
+    GPIO_ODR(GPIOC_BASE) = 0;
+    SPI_STS(SPI3_BASE) = SPI_STS_TXE | SPI_STS_RXNE;
+    refuse_starts = 1; // The previously armed acquisition has finished.
+    record_read = 1;
+    assert(fpga_capture_read_slow_point(unmodified));
+    record_read = 0;
+    const uint8_t pins[] = {0,2,6,6,6,2,2,2,2,2,3,7,3,2};
+    const uint8_t cs[] =   {1,1,1,0,1,1,0,1,0,1,1,1,1,1};
+    assert(read_events == sizeof(pins));
+    for (unsigned i = 0; i < read_events; ++i)
+        assert(read_log[i].pins == pins[i] && read_log[i].cs == cs[i]);
+    const unsigned guarded[] = {2,3,5,6};
+    for (unsigned i = 0; i < sizeof(guarded) / sizeof(guarded[0]); ++i) {
+        unsigned j = guarded[i];
+        assert(read_log[j].tick - read_log[j-1].tick >= roll_strobe_cycles);
+    }
+    assert(read_log[10].tick - read_log[9].tick >= 25u * roll_strobe_cycles);
+    transmitted_count = 0;
     fpga_clock_select_legacy(8u | (3u << 16) | (11u << 18) | (3u << 29)); // 240 MHz
     assert(FPGA_ADC_TICK_NS == 20u && fpga_phase_increment(1000) == 42950u);
     fpga_clock_select_legacy(8u | (3u << 16) | (15u << 18) | (2u << 29)); // 192 MHz

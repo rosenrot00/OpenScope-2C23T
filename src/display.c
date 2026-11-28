@@ -3,6 +3,10 @@
 #include "board.h"
 #include "font.h"
 #include "hw.h"
+#if !HW_TARGET_HW40
+#include "scope.h"
+#include "irq_guard.h"
+#endif
 
 #include <stdint.h>
 
@@ -10,7 +14,12 @@
 #define LCD_MAX_DIRTY_RECTS 24u
 #define LCD_USE_FRAMEBUFFER 1u
 #define LCD_FSMC_READ_TIMING  0x02020424u
+#if !HW_TARGET_HW40
+// Stock 2.0.2 LCD init at 0x080183D4: address setup 2, data setup 2.
+#define LCD_FSMC_WRITE_TIMING 0x00000202u
+#else
 #define LCD_FSMC_WRITE_TIMING 0x00000101u
+#endif
 #define DMA_CH1_CLEAR_FLAGS 0x0000000Fu
 #define DMA_CH1_TC_FLAG     0x00000002u
 #define DMA_CH1_TE_FLAG     0x00000008u
@@ -407,12 +416,19 @@ static uint8_t lcd_dma_write_words_sync(const uint16_t *src, uint16_t words) {
 }
 
 #if LCD_USE_FRAMEBUFFER
+#if LEGACY_RING_TRIGGER && SCOPE_RATE_PROBE
+static uint32_t panel_pixels_sent;
+uint32_t lcd_bench_pixel_count(void) { return panel_pixels_sent; }
+#endif
 static void frame_flush_words(const uint16_t *src, uint32_t words) {
     while (words) {
         uint16_t chunk = words > 65535u ? 65535u : (uint16_t)words;
         if (!lcd_dma_write_words_sync(src, chunk)) {
             return;
         }
+#if LEGACY_RING_TRIGGER && SCOPE_RATE_PROBE
+        panel_pixels_sent += chunk;
+#endif
         src += chunk;
         words -= chunk;
     }
@@ -432,6 +448,66 @@ static void frame_flush_rect(const dirty_rect_t *rect) {
     for (uint16_t y = rect->y0; y <= rect->y1; ++y) {
         frame_flush_words(&frame_buffer[(uint32_t)y * LCD_WIDTH + rect->x0], width);
     }
+}
+static uint8_t panel_deferred;
+#if !HW_TARGET_HW40
+// One interval per row, sourced from the current framebuffer even if a
+// later render updates it again. A zero exclusive end denotes a clean row.
+static struct { uint16_t left, end; } pending_rows[LCD_HEIGHT];
+static uint16_t pending_count, next_row;
+
+static void queue_panel_rect(const dirty_rect_t *r) {
+    for (uint16_t y = r->y0; y <= r->y1; ++y) {
+        if (!pending_rows[y].end) {
+            ++pending_count;
+            pending_rows[y].left = r->x0;
+        } else if (r->x0 < pending_rows[y].left) {
+            pending_rows[y].left = r->x0;
+        }
+        if (r->x1 >= pending_rows[y].end) pending_rows[y].end = r->x1 + 1u;
+    }
+}
+
+void lcd_service_pending_rows(void) {
+    if (panel_deferred) return;
+    for (unsigned budget = 32; pending_count && budget; --budget) {
+        while (!pending_rows[next_row].end) {
+            if (++next_row == LCD_HEIGHT) next_row = 0;
+        }
+        uint16_t left = pending_rows[next_row].left, end = pending_rows[next_row].end;
+        const uint16_t *src = &frame_buffer[(uint32_t)next_row * LCD_WIDTH + left];
+        uint32_t mask = irq_save();
+        uint8_t start = scope_hw_roll_lcd_window();
+        if (start) {
+            lcd_set_window(left, next_row, end - 1u, next_row);
+            lcd_dma_start_words(src, end - left);
+        }
+        irq_restore(mask);
+        if (!start || !lcd_dma_wait()) return;
+        pending_rows[next_row].end = 0;
+        --pending_count;
+        if (++next_row == LCD_HEIGHT) next_row = 0;
+    }
+}
+#endif
+void lcd_defer_panel(uint8_t defer) {
+#if !HW_TARGET_HW40
+    // On leaving roll, carry any outstanding panel damage into the next capture gap.
+    if (defer && !panel_deferred && pending_count) {
+        for (uint16_t y = 0; y < LCD_HEIGHT; ++y) {
+            if (!pending_rows[y].end) continue;
+            dirty_mark(pending_rows[y].left, y, pending_rows[y].end - pending_rows[y].left, 1);
+            pending_rows[y].end = 0;
+        }
+        pending_count = 0;
+    }
+#endif
+    panel_deferred = defer;
+}
+
+void lcd_flush_pending(void) {
+    for (uint8_t i = 0; i < dirty_count; ++i) frame_flush_rect(&dirty_rects[i]);
+    dirty_reset();
 }
 #else
 static const uint16_t *band_prepare_dma_words(uint16_t *buffer,
@@ -493,7 +569,6 @@ void lcd_render(lcd_render_fn_t render, void *ctx) {
         return;
     }
 
-    dirty_reset();
     lcd_pass = LCD_PASS_COLLECT;
     render(ctx);
 
@@ -508,6 +583,15 @@ void lcd_render(lcd_render_fn_t render, void *ctx) {
     render(ctx);
     lcd_pass = LCD_PASS_IDLE;
 
+    // Keep damage from *all* renders (trace, keys, battery) until the next
+    // completed capture. The framebuffer holds the newest pixels throughout.
+    if (panel_deferred) return;
+#if !HW_TARGET_HW40
+    if (scope_hw_roll_active()) {
+        for (uint8_t i = 0; i < count; ++i) queue_panel_rect(&dirty_rects[i]);
+        lcd_service_pending_rows();
+    } else
+#endif
     for (uint8_t i = 0; i < count; ++i) {
         frame_flush_rect(&dirty_rects[i]);
     }

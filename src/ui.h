@@ -24,6 +24,7 @@ enum {
 void ui_init(void);
 void ui_handle_keys(uint32_t events);
 void ui_tick(uint32_t elapsed_ms);
+void ui_scope_frequency_text(char out[12], uint8_t idx);
 void ui_set_load_sample(uint32_t active_ticks, uint32_t idle_ticks);
 void ui_dmm_measurement_updated(void);
 void ui_note_runtime_settings(void);

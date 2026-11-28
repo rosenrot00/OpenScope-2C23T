@@ -35,7 +35,7 @@ uint8_t usb_cdc_is_configured(void) { return charging; }
 uint8_t scope_hw_enabled(void) { return 1; }
 uint8_t scope_hw_ready(void) { return 1; }
 uint32_t load_counter_read(void) { return 0; }
-uint32_t board_cycle_counter_read(void) { return 0; }
+uint32_t board_wall_cycles(void) { return 0; }
 uint32_t load_counter_elapsed(uint32_t start, uint32_t end) { return end - start; }
 void fw_update_status(fw_update_status_t *status) { memset(status, 0, sizeof(*status)); }
 uint8_t arb_file_count(void) { return 0; }

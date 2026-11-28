@@ -1,6 +1,10 @@
 #include "board.h"
 
 #include "app_config.h"
+#include "clock_tree.h"
+#include "elapsed_clock.h"
+#include "key_timing.h"
+#include "irq_guard.h"
 #include "hw.h"
 
 #include <stdint.h>
@@ -43,9 +47,62 @@ static volatile uint8_t g_dmm_beep_irq_full;
 static volatile uint8_t g_dmm_beep_edge_seen;
 static volatile uint8_t g_power_off_requested;
 
+#if !HW_TARGET_HW40
+static uint32_t delay_iterations = 12000u;
+
+static uint8_t clock_wait(volatile uint32_t *reg, uint32_t mask, uint32_t expected) {
+    for (uint32_t n = 0; n < 500000u; ++n)
+        if ((*reg & mask) == expected) return 1;
+    return 0;
+}
+
+static void legacy_scope_clock_init(void) {
+    const uint32_t cfg = RCC_CFGR, misc = RCC_MISC3;
+    volatile uint32_t *ctrl = &REG32(RCC_BASE);
+    const uint32_t pll = 1u << 24, locked = 1u << 25;
+    const uint32_t mult_mask = (15u << 18) | (3u << 29);
+    // Only change the verified 8 MHz HEXT /2, AHB /1, APB1&2 /2 profile.
+    if (clock_ahb_hz(cfg,RCC_CFGR2,misc) != 192000000u ||
+        (cfg & (3u << 16)) != (3u << 16) || (misc & (3u << 12)) ||
+        (cfg & 0x3fffu) != 0x240au || !(cfg & (1u << 31)) ||
+        !(*ctrl & (1u << 17))) return;
+
+    RCC_MISC3 = misc | (3u << 4); // AT32 auto-step for system clock transitions
+    RCC_CFGR = (cfg & ~3u) | 1u; // execute from the already stable crystal
+    if (clock_wait(&RCC_CFGR, 12u, 4u)) {
+        *ctrl &= ~pll;
+        if (clock_wait(ctrl, locked, 0)) {
+            // HEXT / 2 x 60; APB1/APB2 remain at or below 120 MHz.
+            RCC_CFGR = (RCC_CFGR & ~mult_mask) | (11u << 18) | (3u << 29);
+        }
+        *ctrl |= pll;
+        if (!clock_wait(ctrl, locked, locked)) {
+            *ctrl &= ~pll;
+            if (clock_wait(ctrl, locked, 0))
+                RCC_CFGR = (RCC_CFGR & ~mult_mask) | (cfg & mult_mask);
+            *ctrl |= pll;
+        }
+        if (clock_wait(ctrl, locked, locked)) {
+            RCC_CFGR = (RCC_CFGR & ~3u) | 2u;
+            (void)clock_wait(&RCC_CFGR,12u,8u);
+        }
+    } else {
+        RCC_CFGR = (RCC_CFGR & ~3u) | 2u;
+    }
+    RCC_MISC3 = misc;
+    if (clock_ahb_hz(RCC_CFGR,RCC_CFGR2,RCC_MISC3) == 240000000u)
+        delay_iterations = 15000u;
+}
+#endif
+
 void delay_ms(uint32_t ms) {
     while (ms--) {
-        for (volatile uint32_t i = 0; i < 12000u; ++i) {
+#if !HW_TARGET_HW40
+        const uint32_t loops = delay_iterations;
+#else
+        const uint32_t loops = 12000u;
+#endif
+        for (volatile uint32_t i = 0; i < loops; ++i) {
             __asm__ volatile("nop");
         }
     }
@@ -68,12 +125,36 @@ void gpio_config_mask(uint32_t base, uint16_t mask, uint8_t cfg) {
     }
 }
 
+static elapsed_clock_t elapsed_clock;
+static uint32_t core_cycles_per_us;
+
+static void wall_timer_start(uint32_t timer_hz) {
+    // TMR2 resets in 16-bit mode. Enable plus mode before loading PR.
+    const uint32_t plus_mode = 1u << 10;
+    TMR_CTRL1(TMR2_BASE) = plus_mode;
+    TMR_PSC(TMR2_BASE) = timer_hz / 1000000u - 1u;
+    TMR_PR(TMR2_BASE) = UINT32_MAX;
+    TMR_EG(TMR2_BASE) = 1u;
+    TMR_CTRL1(TMR2_BASE) = plus_mode | 1u;
+}
+
 void board_init(void) {
     REG32(SCB_VTOR) = APP_BASE_ADDR;
+#if !HW_TARGET_HW40
+    legacy_scope_clock_init();
+#endif
 
     REG32(0xE000EDFCu) |= 1u << 24; // DEMCR.TRCENA
     REG32(0xE0001004u) = 0; // DWT.CYCCNT
     REG32(0xE0001000u) |= 1u; // DWT.CTRL.CYCCNTENA
+    elapsed_clock.cycles_per_ms = clock_ahb_hz(RCC_CFGR, RCC_CFGR2, RCC_MISC3) / 1000u;
+    core_cycles_per_us = elapsed_clock.cycles_per_ms / 1000u;
+    uint32_t pclk = clock_apb1_hz(RCC_CFGR, RCC_CFGR2, RCC_MISC3);
+    uint32_t timer_hz = pclk * (((RCC_CFGR >> 8) & 7u) >= 4u ? 2u : 1u);
+    RCC_APB1ENR |= 1u; // TMR2, free running even in shallow sleep
+    REG32(RCC_BASE + 0x10u) |= 1u;
+    REG32(RCC_BASE + 0x10u) &= ~1u;
+    wall_timer_start(timer_hz);
 
     RCC_APB2ENR |= (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4) | (1u << 5) | (1u << 6);
     RCC_AHBENR |= (1u << 8);
@@ -101,19 +182,29 @@ uint32_t board_cycle_counter_read(void) {
     return REG32(0xE0001004u);
 }
 
+uint32_t board_wall_cycles(void) {
+    return TMR_CNT(TMR2_BASE) * core_cycles_per_us;
+}
+
+uint32_t board_millis(void) {
+    return elapsed_clock_ms(&elapsed_clock, board_wall_cycles());
+}
+
 void load_counter_init(void) {
-    SYSTICK_CTRL = 0;
-    SYSTICK_LOAD = 0x00FFFFFFu;
-    SYSTICK_VAL = 0;
-    SYSTICK_CTRL = 5u; // processor clock, no interrupt
+    REG32(0xe000ed10u) &= ~6u; // SLEEP-NOW; never deep sleep or sleep-on-exit
+    *(volatile uint8_t *)(uintptr_t)(0xe000e400u + 28u) = 0xf0;
+    TMR_C1DT(TMR2_BASE) = TMR_CNT(TMR2_BASE) + 1000u;
+    TMR_STS(TMR2_BASE) = 0;
+    TMR_IDEN(TMR2_BASE) = 2u; // internal compare, no pin output
+    REG32(NVIC_ISER0) = 1u << 28;
 }
 
 uint32_t load_counter_read(void) {
-    return SYSTICK_VAL & 0x00FFFFFFu;
+    return board_wall_cycles();
 }
 
 uint32_t load_counter_elapsed(uint32_t start, uint32_t end) {
-    return (start - end) & 0x00FFFFFFu;
+    return end - start;
 }
 
 void power_key_exti_init(void) {
@@ -475,119 +566,22 @@ uint32_t input_read_keys(void) {
 }
 
 static uint32_t input_debounced_keys(void) {
-    enum {
-        DEBOUNCE_STABLE_POLLS = 2,
-    };
-    static uint32_t stable_keys;
-    static uint32_t candidate_keys;
-    static uint8_t stable_count;
+    static uint32_t stable_keys, a, b, c;
     uint32_t raw = input_read_keys();
-
-    if (raw == candidate_keys) {
-        if (stable_count < DEBOUNCE_STABLE_POLLS) {
-            ++stable_count;
-        }
-    } else {
-        candidate_keys = raw;
-        stable_count = 0;
-    }
-
-    if (stable_count >= DEBOUNCE_STABLE_POLLS) {
-        stable_keys = candidate_keys;
-    }
+    uint32_t agreed = ~((raw ^ a) | (raw ^ b) | (raw ^ c));
+    stable_keys = (stable_keys & ~agreed) | (raw & agreed);
+    c = b; b = a; a = raw;
     return stable_keys;
 }
 
-static uint32_t input_repeat_event(uint32_t now,
-                                   uint32_t last,
-                                   uint32_t key,
-                                   uint16_t *hold_ms,
-                                   uint16_t *repeat_ms) {
-    enum {
-        INPUT_POLL_MS = 20,
-        REPEAT_START_MS = 360,
-        REPEAT_FAST_MS = 900,
-        REPEAT_SLOW_INTERVAL_MS = 120,
-        REPEAT_FAST_INTERVAL_MS = 40,
-    };
-    uint16_t interval;
-
-    if (!(now & key)) {
-        *hold_ms = 0;
-        *repeat_ms = 0;
-        return 0;
-    }
-    if (!(last & key)) {
-        *hold_ms = 0;
-        *repeat_ms = 0;
-        return 0;
-    }
-
-    if (*hold_ms < 2000u) {
-        *hold_ms = (uint16_t)(*hold_ms + INPUT_POLL_MS);
-    }
-    if (*hold_ms < REPEAT_START_MS) {
-        return 0;
-    }
-
-    interval = *hold_ms >= REPEAT_FAST_MS ? REPEAT_FAST_INTERVAL_MS : REPEAT_SLOW_INTERVAL_MS;
-    *repeat_ms = (uint16_t)(*repeat_ms + INPUT_POLL_MS);
-    if (*repeat_ms >= interval) {
-        *repeat_ms = 0;
-        return key | KEY_REPEAT;
-    }
-    return 0;
-}
-
-static uint32_t input_short_long_event(uint32_t now,
-                                       uint32_t last,
-                                       uint32_t key,
-                                       uint32_t long_key,
-                                       uint16_t *hold_ms,
-                                       uint8_t *long_sent) {
-    enum {
-        INPUT_POLL_MS = 20,
-        LONG_PRESS_MS = 700,
-    };
-
-    if (now & key) {
-        if (!(last & key)) {
-            *hold_ms = 0;
-            *long_sent = 0;
-            return 0;
-        }
-        if (!*long_sent) {
-            if (*hold_ms < LONG_PRESS_MS) {
-                *hold_ms = (uint16_t)(*hold_ms + INPUT_POLL_MS);
-            }
-            if (*hold_ms >= LONG_PRESS_MS) {
-                *long_sent = 1;
-                return long_key;
-            }
-        }
-        return 0;
-    }
-
-    if (last & key) {
-        uint32_t event = *long_sent ? 0u : key;
-        *hold_ms = 0;
-        *long_sent = 0;
-        return event;
-    }
-
-    *hold_ms = 0;
-    *long_sent = 0;
-    return 0;
-}
-
-uint32_t input_pressed_events(void) {
+static uint32_t input_scan_events(uint32_t elapsed_ms) {
     enum {
         SHORT_LONG_KEYS = KEY_MOVE | KEY_F2 | KEY_F3 | KEY_F4 | KEY_AUTO | KEY_SAVE | KEY_CH1,
-        STARTUP_GUARD_POLLS = 10,
+        STARTUP_GUARD_MS = 200,
     };
     static uint32_t last_keys;
     static uint32_t startup_block_keys;
-    static uint8_t startup_guard_polls = STARTUP_GUARD_POLLS;
+    static uint16_t startup_guard_ms = STARTUP_GUARD_MS;
     static uint8_t initialized;
     static uint16_t move_hold_ms;
     static uint16_t f2_hold_ms;
@@ -621,8 +615,8 @@ uint32_t input_pressed_events(void) {
         return 0;
     }
 
-    if (startup_guard_polls) {
-        --startup_guard_polls;
+    if (startup_guard_ms) {
+        startup_guard_ms = elapsed_ms >= startup_guard_ms ? 0u : (uint16_t)(startup_guard_ms - elapsed_ms);
         startup_block_keys |= now & SHORT_LONG_KEYS;
         last_keys = now;
         return 0;
@@ -643,20 +637,63 @@ uint32_t input_pressed_events(void) {
     events &= ~KEY_SAVE;
     events &= ~KEY_CH1;
 
-    events |= input_short_long_event(now, last_keys, KEY_MOVE, KEY_MOVE_LONG, &move_hold_ms, &move_long_sent);
-    events |= input_short_long_event(now, last_keys, KEY_F2, KEY_F2_LONG, &f2_hold_ms, &f2_long_sent);
-    events |= input_short_long_event(now, last_keys, KEY_F3, KEY_F3_LONG, &f3_hold_ms, &f3_long_sent);
-    events |= input_short_long_event(now, last_keys, KEY_F4, KEY_F4_LONG, &f4_hold_ms, &f4_long_sent);
-    events |= input_short_long_event(now, last_keys, KEY_AUTO, KEY_AUTO_LONG, &auto_hold_ms, &auto_long_sent);
-    events |= input_short_long_event(now, last_keys, KEY_SAVE, KEY_SAVE_LONG, &save_hold_ms, &save_long_sent);
+    events |= input_short_long_event(now, last_keys, KEY_MOVE, KEY_MOVE_LONG, &move_hold_ms, &move_long_sent, elapsed_ms);
+    events |= input_short_long_event(now, last_keys, KEY_F2, KEY_F2_LONG, &f2_hold_ms, &f2_long_sent, elapsed_ms);
+    events |= input_short_long_event(now, last_keys, KEY_F3, KEY_F3_LONG, &f3_hold_ms, &f3_long_sent, elapsed_ms);
+    events |= input_short_long_event(now, last_keys, KEY_F4, KEY_F4_LONG, &f4_hold_ms, &f4_long_sent, elapsed_ms);
+    events |= input_short_long_event(now, last_keys, KEY_AUTO, KEY_AUTO_LONG, &auto_hold_ms, &auto_long_sent, elapsed_ms);
+    events |= input_short_long_event(now, last_keys, KEY_SAVE, KEY_SAVE_LONG, &save_hold_ms, &save_long_sent, elapsed_ms);
 
-    events |= input_repeat_event(now, last_keys, KEY_LEFT, &left_hold_ms, &left_repeat_ms);
-    events |= input_repeat_event(now, last_keys, KEY_RIGHT, &right_hold_ms, &right_repeat_ms);
-    events |= input_repeat_event(now, last_keys, KEY_UP, &up_hold_ms, &up_repeat_ms);
-    events |= input_repeat_event(now, last_keys, KEY_DOWN, &down_hold_ms, &down_repeat_ms);
+    events |= input_repeat_event(now, last_keys, KEY_LEFT, &left_hold_ms, &left_repeat_ms, elapsed_ms);
+    events |= input_repeat_event(now, last_keys, KEY_RIGHT, &right_hold_ms, &right_repeat_ms, elapsed_ms);
+    events |= input_repeat_event(now, last_keys, KEY_UP, &up_hold_ms, &up_repeat_ms, elapsed_ms);
+    events |= input_repeat_event(now, last_keys, KEY_DOWN, &down_hold_ms, &down_repeat_ms, elapsed_ms);
 
-    events |= input_short_long_event(now, last_keys, KEY_CH1, KEY_CH1_LONG, &ch1_hold_ms, &ch1_long_sent);
+    events |= input_short_long_event(now, last_keys, KEY_CH1, KEY_CH1_LONG, &ch1_hold_ms, &ch1_long_sent, elapsed_ms);
 
     last_keys = now;
     return events;
+}
+
+enum { KEY_FIFO_SIZE = 32, KEY_SCAN_US = 5000 };
+static volatile uint32_t key_fifo[KEY_FIFO_SIZE];
+static volatile uint8_t key_head, key_tail, power_pending;
+
+void TMR2_IRQHandler(void) {
+    static uint32_t last_scan;
+    uint32_t mask = irq_save();
+    uint32_t now = TMR_CNT(TMR2_BASE);
+    TMR_STS(TMR2_BASE) = ~2u;
+    uint32_t deadline = TMR_C1DT(TMR2_BASE) + 1000u;
+    if ((int32_t)(deadline - now) < 10) deadline = now + 1000u;
+    TMR_C1DT(TMR2_BASE) = deadline;
+    irq_restore(mask);
+    uint32_t us = now - last_scan;
+    if (us < KEY_SCAN_US) return;
+    last_scan += (us / 1000u) * 1000u;
+    uint32_t events = input_scan_events(us / 1000u);
+    if (!events) return;
+    if (events & KEY_POWER) power_pending = 1;
+    events &= ~KEY_POWER;
+    uint8_t next = (key_head + 1u) % KEY_FIFO_SIZE;
+    // Reserve space for deliberate presses if a long operation delays the UI.
+    if ((events & KEY_REPEAT) && (uint8_t)((key_head-key_tail) & (KEY_FIFO_SIZE-1)) >= KEY_FIFO_SIZE/2) return;
+    if (events && next != key_tail) {
+        key_fifo[key_head] = events;
+        key_head = next;
+    }
+}
+
+uint8_t input_event_pending(void) { return power_pending || key_tail != key_head; }
+
+uint32_t input_take_event(void) {
+    if (power_pending) return KEY_POWER;
+    if (key_tail == key_head) return 0;
+    uint32_t event = key_fifo[key_tail];
+    key_tail = (key_tail + 1u) % KEY_FIFO_SIZE;
+    return event;
+}
+
+void board_idle_wait(void) {
+    __asm__ volatile("dsb\n\twfi\n\tisb" ::: "memory");
 }

@@ -16,9 +16,11 @@
 #define GPIOE_BASE  0x40011800u
 #define ADC1_BASE   0x40012400u
 #define TMR1_BASE   0x40012C00u
+#define TMR2_BASE   0x40000000u
 #define DMA1_BASE   0x40020000u
 #define FLASH_R_BASE 0x40022000u
 #define TMR5_BASE   0x40000C00u
+#define TMR7_BASE   0x40001400u
 #define SPI2_BASE   0x40003800u
 #define SPI3_BASE   0x40003C00u
 #define USART3_BASE 0x40004800u
@@ -98,6 +100,7 @@
 #define TMR_EG(base)    REG32((base) + 0x14u)
 #define TMR_CCM1(base)  REG32((base) + 0x18u)
 #define TMR_CCEN(base)  REG32((base) + 0x20u)
+#define TMR_CNT(base)   REG32((base) + 0x24u)
 #define TMR_PSC(base)   REG32((base) + 0x28u)
 #define TMR_PR(base)    REG32((base) + 0x2Cu)
 #define TMR_C1DT(base)  REG32((base) + 0x34u)

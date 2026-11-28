@@ -1,0 +1,58 @@
+#include <assert.h>
+#include <stdio.h>
+#include "../src/key_timing.h"
+#include "../src/elapsed_clock.h"
+
+#define F2_IRQ_GUARD_H
+static unsigned locks, masked;
+static uint32_t irq_save(void) {
+    unsigned previous = masked;
+    masked = 1;
+    ++locks;
+    return previous;
+}
+static void irq_restore(uint32_t previous) { masked = previous; }
+#include "../src/scope.c"
+
+static void test_snapshot(void) {
+    uint8_t a[300], b[300];
+    uint16_t count = 0, seq = UINT16_MAX;
+    scope_slow_seq = seq;
+    scope_slow_count = 300;
+    scope_slow_write_index = 299;
+    scope_slow_samples[598] = 12;
+    scope_slow_samples[599] = 34;
+    scope_slow_samples[0] = 56;
+    assert(!scope_hw_slow_snapshot(a, b, 300, 0, &count, &seq));
+    assert(!locks && !count);
+    masked = 1;
+    assert(scope_hw_slow_snapshot(a, b, 300, 1, &count, &seq));
+    assert(locks == 1 && masked && count == 300 && a[0] == 12 && b[0] == 34 && a[1] == 56);
+    masked = scope_slow_seq = 0;
+    assert(scope_hw_slow_snapshot(a, b, 300, 0, &count, &seq));
+    assert(seq == 0 && locks == 2 && !masked);
+    assert(!scope_hw_slow_snapshot(a, b, 300, 0, &count, &seq) && locks == 2);
+}
+
+int main(void) {
+    test_snapshot();
+    assert(scope_roll_sample_ms(18) == 2 && scope_roll_sample_ms(19) == 4);
+    assert(scope_roll_sample_ms(21) == 20 && scope_roll_sample_ms(25) == 400);
+    for (uint32_t rate = 192000; rate <= 240000; rate += 48000) {
+        uint32_t start = UINT32_MAX - 74;
+        elapsed_clock_t clock = {start, UINT32_MAX - 1, rate};
+        assert(elapsed_clock_ms(&clock, start + rate - 1) == UINT32_MAX - 1);
+        assert(elapsed_clock_ms(&clock, start + rate + 77) == UINT32_MAX);
+        assert(elapsed_clock_ms(&clock, start + 31*rate) == 29);
+    }
+    uint8_t sent = 0;
+    uint16_t hold = 0, repeat = 0;
+    assert(!input_short_long_event(KEY_MOVE, 0, KEY_MOVE, KEY_MOVE_LONG, &hold, &sent, 700));
+    assert(!input_short_long_event(KEY_MOVE, KEY_MOVE, KEY_MOVE, KEY_MOVE_LONG, &hold, &sent, 699));
+    assert(input_short_long_event(KEY_MOVE, KEY_MOVE, KEY_MOVE, KEY_MOVE_LONG, &hold, &sent, 1) == KEY_MOVE_LONG);
+    assert(!input_short_long_event(0, KEY_MOVE, KEY_MOVE, KEY_MOVE_LONG, &hold, &sent, 30));
+    assert(!input_repeat_event(KEY_UP, KEY_UP, KEY_UP, &hold, &repeat, 359));
+    assert(input_repeat_event(KEY_UP, KEY_UP, KEY_UP, &hold, &repeat, 150) == (KEY_UP | KEY_REPEAT));
+    assert(!input_repeat_event(KEY_UP, KEY_UP, KEY_UP, &hold, &repeat, 0));
+    puts("Roll snapshots, timebase intervals, real elapsed time and held keys passed");
+}

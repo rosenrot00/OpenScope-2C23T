@@ -11,6 +11,11 @@ typedef void (*lcd_render_fn_t)(void *ctx);
 void lcd_init(void);
 void lcd_display_on(void);
 void lcd_render(lcd_render_fn_t render, void *ctx);
+#if !HW_TARGET_HW40
+void lcd_service_pending_rows(void);
+#endif
+void lcd_defer_panel(uint8_t defer);
+void lcd_flush_pending(void);
 // Inside a render pass: recompose and transfer only this inclusive rectangle.
 void lcd_region(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, lcd_render_fn_t draw, void *ctx);
 void lcd_fill(uint16_t color);
@@ -22,6 +27,9 @@ void lcd_text_transparent(uint16_t x, uint16_t y, const char *text, uint16_t fg,
 void lcd_text_center(uint16_t x, uint16_t y, uint16_t w, const char *text, uint16_t fg, uint16_t bg, uint8_t scale);
 uint16_t lcd_text_width(const char *text, uint8_t scale);
 const uint16_t *lcd_framebuffer(void);
+#if LEGACY_RING_TRIGGER && SCOPE_RATE_PROBE
+uint32_t lcd_bench_pixel_count(void);
+#endif
 
 // Low-level hooks for gfx.c: during the collect pass a primitive only marks
 // its bounding box dirty; during the render pass it writes pixels.

@@ -1,4 +1,8 @@
 #define SCOPE_UI_SAFE_STUB 0
+#if HW_TARGET_HW40
+#define HW4_CH2_RAW_USB 1
+#define HW4_TAIL_USB 1
+#endif
 #include "../src/ui.c"
 
 #include <assert.h>
@@ -12,17 +16,57 @@ static int16_t clipped[4];
 static int16_t math_first_y;
 static int16_t math_last_y;
 static unsigned arm_count;
+static unsigned arms_at_read, panel_windows;
 static unsigned configure_count;
+static unsigned timer_starts;
+static uint8_t configured_timer_roll;
 static uint8_t configured_timebase;
 static uint8_t configured_range[2];
 static uint8_t configured_coupling[2];
 static uint8_t capture_ready;
+static uint8_t roll_snapshot_ready;
 static unsigned flush_count;
 static uint32_t test_cycles;
 static const uint8_t *capture_input;
-uint32_t board_cycle_counter_read(void) { return test_cycles; }
+uint32_t board_wall_cycles(void) { return test_cycles; }
 
 void scope_hw_arm(void) { ++arm_count; }
+#if HW_TARGET_HW40
+static char tx_meta[280], tx_ch2[620];
+static unsigned tx_count;
+uint8_t usb_cdc_is_configured(void) { return 1; }
+void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
+    ++tx_count;
+    if (tx_count == 1) {
+        assert(len < sizeof(tx_meta) && !memcmp(data, "$SCOPE,", 7));
+        memcpy(tx_meta, data, len);
+        tx_meta[len] = 0;
+    } else if (len >= 8 && !memcmp(data, "$WAVE,2,", 8)) {
+        assert(len < sizeof(tx_ch2));
+        memcpy(tx_ch2, data, len);
+        tx_ch2[len] = 0;
+    }
+}
+
+static unsigned pause_count;
+#endif
+void lcd_flush_pending(void) {
+    assert(capture_ready && arm_count == arms_at_read);
+    ++panel_windows;
+    test_cycles += 900000u;
+}
+void lcd_defer_panel(uint8_t defer) { (void)defer; }
+#if HW_TARGET_HW40
+static uint8_t last_pause_ms;
+uint32_t scope_hw4_wait_ms(uint8_t ms) {
+    assert(capture_ready && arm_count == arms_at_read + 1);
+    assert(ms != 0);
+    ++pause_count;
+    last_pause_ms = ms;
+    test_cycles += ms * 240000u;
+    return ms * 240000u;
+}
+#endif
 void scope_hw_set_offsets(uint16_t dac0, uint16_t dac1) { (void)dac0; (void)dac1; }
 void settings_note(const settings_state_t *settings) { (void)settings; }
 void settings_flush(void) { ++flush_count; }
@@ -31,6 +75,7 @@ uint8_t scope_hw_read_capture(uint8_t *dst, uint16_t len, uint8_t timebase) {
     (void)timebase;
     assert(len == SCOPE_SAMPLE_BYTES);
     if (!capture_ready) return 0;
+    arms_at_read = arm_count;
     memcpy(dst, capture_input ? capture_input : scope_samples, len);
     return 1;
 }
@@ -39,14 +84,20 @@ uint8_t scope_hw_capture_point(uint8_t sample[2], uint8_t timebase) {
     return 0;
 }
 uint8_t scope_hw_slow_snapshot(uint8_t *ch1, uint8_t *ch2, uint16_t max_points,
-                              uint16_t *count, uint16_t *seq) {
-    (void)ch1; (void)ch2; (void)max_points; (void)count; (void)seq;
-    return 0;
+                              uint8_t force, uint16_t *count, uint16_t *seq) {
+    (void)force;
+    if (!roll_snapshot_ready) return 0;
+    assert(max_points >= 2);
+    ch1[0] = ch1[1] = ch2[0] = ch2[1] = 128;
+    *count = 2;
+    *seq += 2;
+    return 1;
 }
-void scope_hw_slow_start(uint8_t timebase) { (void)timebase; }
+void scope_hw_slow_start(uint8_t timebase) { (void)timebase; ++timer_starts; }
 void scope_hw_slow_stop(void) {}
 void scope_hw_configure_channels(uint8_t timebase, uint8_t range0, uint8_t range1,
-                                 uint8_t dc0, uint8_t dc1, uint16_t dac0, uint16_t dac1) {
+                                 uint8_t dc0, uint8_t dc1, uint16_t dac0, uint16_t dac1, uint8_t timer_roll) {
+    configured_timer_roll = timer_roll;
     (void)dac0; (void)dac1;
     ++configure_count;
     configured_timebase = timebase;
@@ -106,7 +157,7 @@ static void setup(void) {
     scope_h_pos = 0;
     scope_measure_hist_ready = 0;
     scope_measure_hist_pos = 0;
-    scope_slow_roll_count = scope_slow_roll_head = 0;
+    scope_slow_roll_count = 0;
     scope_roll_display_offset = 0;
     for (uint8_t ch = 0; ch < 2; ++ch) {
         scope_ch_enabled[ch] = 1;
@@ -117,7 +168,12 @@ static void setup(void) {
         scope_ch_pos[ch] = 0;
     }
     math_lines = arm_count = configure_count = 0;
+#if HW_TARGET_HW40
+    pause_count = 0;
+    last_pause_ms = 0;
+#endif
     capture_ready = 0;
+    roll_snapshot_ready = 0;
     capture_input = NULL;
     test_cycles = 0;
     scope_auto_sweep = SWEEP_IDLE;
@@ -135,11 +191,11 @@ static void test_hardware_timing(void) {
     for (uint8_t tb = 0; tb < SCOPE_TIMEBASE_COUNT; ++tb) {
         ui.scope_timebase = tb;
         assert(scope_slow_roll_active() == (tb >= (HW_TARGET_HW40 ? 21 : 18)));
-        assert(scope_soft_roll_active() == (!HW_TARGET_HW40 && tb == 18));
-        assert(scope_irq_roll_active() == (tb >= (HW_TARGET_HW40 ? 21 : 19)));
         uint32_t tick = HW_TARGET_HW40 ? 20u : 25u;
         uint8_t dense = !HW_TARGET_HW40 && tb >= 15u && tb <= 17u;
         uint32_t span = (dense ? 209715200u : 52428800u) / scope_timebase_unit_ns[tb];
+        uint8_t bridge = !HW_TARGET_HW40 && tb == 14u;
+        if (bridge) span = 461u;
         if (span > 0x100000u) span = 0x100000u;
         uint32_t expected = scope_slow_roll_active() ?
             (scope_timebase_unit_ns[tb] * 2u + 2u) / 5u :
@@ -148,7 +204,7 @@ static void test_hardware_timing(void) {
         uint64_t screen_ns = (uint64_t)scope_timebase_unit_ns[tb] * 120u;
         uint64_t visible = (screen_ns + expected / 2u) / expected;
         if (visible < 2u) visible = 2u;
-        if (!dense && visible > 300u) visible = 300u;
+        if (!dense && !bridge && visible > 300u) visible = 300u;
         if (dense) assert(visible > 940u && visible < 980u);
         assert(scope_visible_sample_count() == visible);
         if (scope_slow_roll_active()) assert(scope_visible_sample_count() == 300u);
@@ -164,6 +220,16 @@ static void test_hardware_timing(void) {
     ui.scope_timebase = 17;
     assert(scope_sample_period_ns() == (HW_TARGET_HW40 ? 806597u : 252062u));
     assert(scope_visible_sample_count() == (HW_TARGET_HW40 ? 298u : 952u));
+#if !HW_TARGET_HW40
+    assert(scope_hw_span_for_unit_ns(100000u) > scope_hw_span_for_unit_ns(200000u));
+    assert(scope_hw_span_for_unit_ns(200000u) > scope_hw_span_for_unit_ns(500000u));
+    ui.scope_timebase = 14;
+    assert(scope_visible_sample_count() == 422u);
+    uint8_t saved_tick = fpga_adc_tick_ns;
+    fpga_adc_tick_ns = 20u;
+    assert(scope_visible_sample_count() == 528u);
+    fpga_adc_tick_ns = saved_tick;
+#endif
 #if HW_TARGET_HW40
     // Truncated spans 10, 5 and 2 stretch the HW4 50MS, 100MS and 200MS captures.
     ui.scope_timebase = 18;
@@ -190,16 +256,18 @@ static void test_frequency(void) {
         ui.scope_timebase = tb;
         fill_square(25, 12, 96, 160);
         uint64_t period = 25ull * scope_sample_period_ns();
-        uint32_t expected = (uint32_t)((1000000000ull + period / 2u) / period);
+        float expected = 1e9f / (float)period;
         assert(scope_estimate_freq_hz_window(0, 2, 2046, 96, 160) == expected);
     }
     ui.scope_timebase = 19;
-    assert(scope_estimate_freq_hz_window(0, 2, 2046, 96, 160) == 10u);
+    assert(scope_estimate_freq_hz_window(0, 2, 2046, 96, 160) ==
+           1e9f / (25.0f * scope_sample_period_ns()));
 #if HW_TARGET_HW40
     // A 1 Hz square wave at 200MS spans five divisions of real time.
     ui.scope_timebase = 20;
     fill_square(95, 48, 96, 160);
-    assert(scope_estimate_freq_hz_window(0, 2, 2046, 96, 160) == 1u);
+    float hz = scope_estimate_freq_hz_window(0, 2, 2046, 96, 160);
+    assert(hz > 0.99f && hz < 1.01f);
     assert(scope_visible_sample_count() * 5u / 12u == 95u);
 #endif
     ui.scope_timebase = 15;
@@ -210,9 +278,9 @@ static void test_frequency(void) {
         scope_samples[2*i+1] = phase >= 40 && phase < 52 ?
                               (phase & 1u ? 158 : 154) : scope_samples[2*i];
     }
-    uint32_t expected = (uint32_t)(1e9 / (92.0 * scope_sample_period_ns()) + 0.5);
+    float expected = 1e9f / (92.0f * scope_sample_period_ns());
     for (uint8_t ch = 0; ch < 2; ++ch)
-        assert(scope_estimate_freq_hz_window(ch, 2, 2046, 128, 184) == expected);
+        assert((uint32_t)(scope_estimate_freq_hz_window(ch, 2, 2046, 128, 184) + 0.5f) == (uint32_t)(expected + 0.5f));
 }
 
 static void test_mean(void) {
@@ -558,6 +626,26 @@ static uint8_t test_poll_frame(void) {
     return got;
 }
 
+static void test_free_trigger(void) {
+    setup();
+    ui.scope_trigger_mode = SCOPE_TRIGGER_FREE;
+    ui.running = 1;
+    assert(!test_poll_frame());
+    capture_ready = 1;
+    memset(scope_samples, 128, sizeof(scope_samples));
+    assert(test_poll_frame() && scope_frame_id == 1 && !scope_trigger_locked);
+    fill_square(50, 25, 100, 150);
+    assert(test_poll_frame() && scope_frame_id == 2 && !scope_trigger_locked && !scope_trigger_offset);
+    assert(ui.running && scope_auto_sweep == SWEEP_IDLE);
+    ui.scope_timebase = SCOPE_SLOW_ROLL_TIMEBASE_START;
+    roll_snapshot_ready = 1;
+    assert(test_poll_frame() && scope_frame_id == 3 && !scope_trigger_locked);
+    scope_roll_trigger_pending = 1;
+    assert(test_poll_frame() && !scope_roll_trigger_pending && !scope_roll_display_offset && ui.running);
+    ui.scope_trigger_mode = SCOPE_TRIGGER_NORMAL;
+    assert(!test_poll_frame() && scope_frame_id == 4);
+}
+
 static void test_auto_sweep_keeps_real_frame(void) {
     static uint8_t raw[SCOPE_SAMPLE_BYTES];
     setup();
@@ -583,6 +671,145 @@ static void test_auto_sweep_keeps_real_frame(void) {
     assert(test_poll_frame() && scope_trigger_locked);
     capture_input = NULL;
 }
+
+#if HW_TARGET_HW40
+static const char *stream_raw(void) {
+    tx_count = 0;
+    tx_ch2[0] = tx_meta[0] = 0;
+    scope_stream_telemetry(66);
+    const char *p = strstr(tx_meta, "\r\n$CH2RAW,");
+    return p ? p + 2 : NULL;
+}
+
+static void test_hw4_period_at_capture_edge(void) {
+    setup();
+    ui.scope_timebase = 12; // 500 us/div
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        scope_min_raw[ch] = 96;
+        scope_max_raw[ch] = 160;
+        for (unsigned i = 0; i < SCOPE_SAMPLE_COUNT; ++i)
+            scope_samples[2*i + ch] = (i >= 2 && i < 10) || i >= 20 ? 160 : 96;
+        uint16_t half_period;
+        // The rise at 2 starts in the guard, leaving only one valid rise at 20.
+        assert(!scope_auto_measure_half_period(ch, &half_period));
+        assert(scope_filtered_freq_hz(ch) == 0);
+        scope_samples[2*2 + ch] = 96; // Move the first rise to 3, inside the window.
+        assert(scope_auto_measure_half_period(ch, &half_period) && half_period == 7);
+        assert(scope_filtered_freq_hz(ch) > 0);
+    }
+}
+
+static void test_ch2_raw_stream(void) {
+    static uint8_t raw[SCOPE_SAMPLE_BYTES];
+    for (uint8_t tb = 10; tb <= 12; ++tb) {
+        setup();
+        ui.scope_timebase = tb;
+        ui.scope_trigger_mode = SCOPE_TRIGGER_NORMAL;
+        scope_frame_id = UINT16_MAX - 1u;
+        capture_input = raw;
+        capture_ready = 1;
+        for (unsigned i = 0; i < SCOPE_SAMPLE_COUNT; ++i) {
+            raw[2*i] = i < 900 ? 100 : 150;
+            raw[2*i+1] = i < 2 ? 0 : i >= 2046 ? 255 : 128;
+        }
+        raw[2*2+1] = raw[2*3+1] = 110;
+        raw[2*2045+1] = 145;
+        for (unsigned i = 2032; i < 2048; ++i) raw[2*i] = (uint8_t)(0xa0 + i - 2032);
+        raw[2*2047+1] = raw[2*2047]; // Keep the observed CH1 value at the end of CH2 in $TAIL.
+        assert(test_poll_frame());
+        const char *line = stream_raw();
+        unsigned id, low, ilow, high, ihigh, first, last, mv;
+        assert(line && sscanf(line, "$CH2RAW,%u,%u,%u,%u,%u,%u,%u,%u",
+                              &id,&low,&ilow,&high,&ihigh,&first,&last,&mv) == 8);
+        assert(strstr(line, "\r\n$TAIL,65535,2032,A0A1A2A3A4A5A6A7A8A9AAABACADAEAF,"
+                            "8080808080808080808080808091FFAF\r\n"));
+        assert(id == UINT16_MAX && low == 110 && ilow == 2 && high == 145 && ihigh == 2045);
+        assert(first > ilow && last < ihigh && first < 900 && last >= 900);
+        assert(mv == scope_raw_span_mv(1, 35) && tx_count == 3 && strlen(tx_ch2) == 610);
+        for (unsigned i = 0; i < 300; ++i) assert(!memcmp(tx_ch2 + 8 + i*2, "80", 2));
+
+        char held[192];
+        strcpy(held, line);
+        raw[2*2+1] = raw[2*3+1] = raw[2*2045+1] = 128;
+        for (unsigned i = 0; i < 900; ++i) raw[2*i] = 150;
+        assert(!test_poll_frame() && !strcmp(held, stream_raw())); // Rejected buffer is not published.
+        for (unsigned i = 0; i < 900; ++i) raw[2*i] = 100;
+        assert(test_poll_frame());
+        line = stream_raw();
+        assert(line && sscanf(line, "$CH2RAW,%u,%u,%u,%u,%u,%u,%u,%u",
+                              &id,&low,&ilow,&high,&ihigh,&first,&last,&mv) == 8);
+        assert(!id && low == 128 && high == 128 && ilow == 2 && ihigh == 2 && !mv);
+        assert(strstr(line, "\r\n$TAIL,0,2032,A0A1A2A3A4A5A6A7A8A9AAABACADAEAF,"
+                            "8080808080808080808080808080FFAF\r\n"));
+        assert(scope_filtered_max_raw(1) > scope_filtered_min_raw(1));
+        scope_ch_enabled[1] = 0;
+        assert(!stream_raw() && !tx_ch2[0]);
+        scope_ch_enabled[1] = 1;
+        ui.scope_timebase = 13;
+        assert(!stream_raw());
+        ui.scope_timebase = tb;
+        scope_frame_valid = 0;
+        assert(!stream_raw() && tx_count == 1);
+    }
+    capture_input = NULL;
+}
+
+static void test_hw4_post_arm_pause(void) {
+    for (uint8_t tb = 0; tb < SCOPE_TIMEBASE_COUNT; ++tb) {
+        setup();
+        panel_windows = 0;
+        ui.scope_timebase = tb;
+        uint8_t ms = !strcmp(scope_timebases[tb], "100us") ? 5 :
+                     !strcmp(scope_timebases[tb], "200us") ? 10 :
+                     !strcmp(scope_timebases[tb], "500us") ? 25 : 0;
+        unsigned quiet = HW4_LCD_QUIET_MIN_US == 100 ? ms != 0 :
+                         HW4_LCD_QUIET_MIN_US == 500 && ms == 25;
+        if (scope_slow_roll_active()) {
+            test_poll_frame();
+            assert(!ms && !pause_count);
+            continue;
+        }
+        assert(!test_poll_frame() && !pause_count && !arm_count);
+        assert(!panel_windows);
+        capture_ready = 1;
+        fill_square(50, 25, 100, 150);
+        assert(test_poll_frame() && scope_trigger_locked);
+        assert(arm_count == 1 && pause_count == (ms != 0) && last_pause_ms == ms);
+        assert(panel_windows == quiet);
+        if (!ms) continue;
+        memset(scope_samples, 128, sizeof(scope_samples));
+        test_cycles = UINT32_MAX - 99u;
+        scope_auto_sweep_arm(test_cycles - SCOPE_AUTO_SWEEP_CYCLES + 1u);
+        assert(!test_poll_frame()); // Wait crosses wrap and the deadline; this capture predates both.
+        assert(panel_windows == 2u * quiet); // The LCD doesn't depend on trigger acceptance.
+        assert(test_poll_frame() && !scope_trigger_locked);
+        ui.scope_trigger_mode = SCOPE_TRIGGER_NORMAL;
+        assert(!test_poll_frame());
+        ui.scope_trigger_mode = SCOPE_TRIGGER_SINGLE;
+        ui.running = 1;
+        assert(!test_poll_frame() && ui.running);
+        fill_square(50, 25, 100, 150);
+        assert(test_poll_frame() && scope_trigger_locked && !ui.running);
+    }
+}
+#else
+static void test_legacy_panel_gap(void) {
+    for (uint8_t tb = 9; tb <= 13; ++tb) {
+        setup();
+        panel_windows = 0;
+        ui.scope_timebase = tb;
+        ui.scope_trigger_mode = SCOPE_TRIGGER_NORMAL;
+        const unsigned quiet = tb >= 10 && tb <= 12;
+        memset(scope_samples, 128, sizeof(scope_samples));
+        assert(!test_poll_frame() && !panel_windows && !arm_count);
+        capture_ready = 1;
+        assert(!test_poll_frame() && panel_windows == quiet && arm_count == 1);
+        fill_square(50, 25, 100, 150);
+        assert(test_poll_frame() && scope_trigger_locked);
+        assert(panel_windows == 2u * quiet && arm_count == 2);
+    }
+}
+#endif
 
 static void test_capture_ownership(void) {
     setup();
@@ -708,7 +935,52 @@ static void test_ground_calibration(void) {
     }
 }
 
+static void test_roll_frequencies(void) {
+    setup();
+    ui.scope_timebase = SCOPE_SLOW_ROLL_TIMEBASE_START;
+    scope_slow_roll_count = SCOPE_SLOW_ROLL_MAX_POINTS;
+    uint32_t hz = HW_TARGET_HW40 ? 1u : 10u;
+    for (unsigned i = 0; i < scope_slow_roll_count; ++i) {
+        scope_slow_roll_raw[0][i] = (i % 50 < 25) ? 130 : 180;
+        scope_slow_roll_raw[1][i] = (i % 25 < 12) ? 145 : 212;
+    }
+    scope_slow_roll_update_stats();
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        float expected = (ch + 1) * hz;
+        assert(scope_filtered_freq_hz(ch) > expected - 0.001f &&
+               scope_filtered_freq_hz(ch) < expected + 0.001f);
+    }
+    scope_measure_hist_ready = 0;
+    scope_slow_roll_count = 12;
+    scope_slow_roll_update_stats();
+    assert(!scope_filtered_freq_hz(0) && !scope_filtered_freq_hz(1));
+    ui.mode = UI_MODE_SCOPE;
+    ui.scope_timebase = 22; // 1 s/div, 40 ms per point
+    scope_frame_valid = 1;
+    scope_slow_roll_count = 300;
+    for (unsigned i = 0; i < 300; ++i)
+        scope_slow_roll_raw[0][i] = i % 62 < 31 ? 188 : 128;
+    scope_slow_roll_update_stats();
+    char text[12];
+    ui_scope_frequency_text(text, 0);
+    assert(!strcmp(text, "0.4Hz"));
+    scope_measure_hist_ready = 0;
+    scope_slow_roll_count = SCOPE_SLOW_ROLL_MAX_POINTS;
+    memset(scope_slow_roll_raw[0], 145, scope_slow_roll_count);
+    scope_ch_enabled[1] = 0;
+    scope_slow_roll_update_stats();
+    assert(!scope_filtered_freq_hz(0) && !scope_filtered_freq_hz(1));
+}
+
 int main(void) {
+    setup();
+    ui.scope_display = SCOPE_DISPLAY_YT;
+    ui.scope_timebase = SCOPE_SLOW_ROLL_TIMEBASE_START - 1u;
+    timer_starts = 0;
+    scope_step_timebase(1);
+    assert(configured_timer_roll && timer_starts == 1);
+    scope_step_timebase(-1);
+    assert(!configured_timer_roll && timer_starts == 1);
     scope_trace_line(0, -20, 100, -10, 0, 50, 0xabcd);
     scope_trace_line(0, 51, 100, 60, 0, 50, 0xabcd);
     assert(!clipped_lines);
@@ -719,8 +991,17 @@ int main(void) {
     test_hardware_timing();
     test_ground_calibration();
     test_frequency();
+    test_roll_frequencies();
     test_capture_ownership();
+#if HW_TARGET_HW40
+    test_hw4_post_arm_pause();
+    test_hw4_period_at_capture_edge();
+    test_ch2_raw_stream();
+#else
+    test_legacy_panel_gap();
+#endif
     test_auto_sweep_keeps_real_frame();
+    test_free_trigger();
     test_mean();
     test_math();
     test_bode_limits();

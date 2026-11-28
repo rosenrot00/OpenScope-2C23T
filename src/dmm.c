@@ -906,8 +906,8 @@ void dmm_tick(uint32_t elapsed_ms) {
         return;
     }
 
-    dmm_retry_ms = (uint16_t)(dmm_retry_ms + elapsed_ms);
-    if (dmm_retry_ms < DMM_BAUD_RETRY_MS) {
+    if (elapsed_ms < (uint32_t)DMM_BAUD_RETRY_MS - dmm_retry_ms) {
+        dmm_retry_ms += (uint16_t)elapsed_ms;
         dmm_format_status();
         return;
     }

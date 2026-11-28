@@ -87,7 +87,7 @@ w25q_write_status_t w25q_write_sector_poll(void) {
     return w25q_write_sector(async_address, async_source) ? W25Q_WRITE_DONE : W25Q_WRITE_ERROR;
 }
 uint8_t w25q_write_sector_busy(void) { return async_steps != 0; }
-uint32_t board_cycle_counter_read(void) { return clock_ticks; }
+uint32_t board_wall_cycles(void) { return clock_ticks; }
 void delay_ms(uint32_t ms) { (void)ms; }
 void fw_update_status(fw_update_status_t *status) {
     *status = test_update_status;
@@ -115,6 +115,7 @@ void fw_update_usb_data(uint32_t lba, uint16_t sector_offset, const uint8_t *dat
 }
 void ui_set_dmm_mode(uint8_t mode) { remote_dmm_mode = mode; ++remote_dmm_mode_calls; }
 void ui_set_main_mode(uint8_t mode) { remote_main_mode = mode; ++remote_main_mode_calls; }
+void ui_scope_frequency_text(char out[12], uint8_t idx) { strcpy(out, idx ? "--" : "0.4Hz"); }
 void ui_scope_set_running(uint8_t run) { (void)run; }
 void ui_scope_trigger_auto(void) {}
 void ui_scope_step_timebase(int8_t dir) { (void)dir; }
@@ -615,6 +616,60 @@ static void test_msc_short_packets(void) {
     for (unsigned i = 0; i < 2u * MSC_SECTOR_SIZE; ++i) assert(disk[20u * MSC_SECTOR_SIZE + i] == 0x55);
 }
 
+static void test_msc_rx_handoff(void) {
+    msc_test_setup();
+    msc_test_cbw(0x2A, 20, 1, 6);
+    usb_msc_poll();
+    // The peripheral has ACKed this OUT, set CTR_RX and switched to NAK.
+    // Main can poll before the USB ISR gets to copy the packet from PMA.
+    uint16_t unread = USB_EP_CTR_RX | (USB_STAT_NAK << 12) | 1u;
+    USB_EPR(1) = unread;
+    msc_storage_poll();
+    assert(USB_EPR(1) == unread);
+    assert(!msc_out_pending && !msc_write_pos);
+
+    // EPR completion bits are cleared by writing zero. A STAT update must
+    // preserve even a completion that arrives *after* the register read.
+    uint16_t keep = USB_EP_CTR_RX | USB_EP_CTR_TX;
+    USB_EPR(1) = 1u;
+    ep_set_rx_stat(1, USB_STAT_VALID);
+    assert((USB_EPR(1) & keep) == keep);
+    USB_EPR(1) = 1u;
+    ep_set_tx_stat(1, USB_STAT_VALID);
+    assert((USB_EPR(1) & keep) == keep);
+}
+
+static uint16_t ep_after_write(uint16_t before, uint16_t write) {
+    const uint16_t toggled = USB_EP_STAT_TX | USB_EP_STAT_RX | USB_EP_DTOG_RX | USB_EP_DTOG_TX;
+    return (uint16_t)((write & (USB_EP_TYPE | USB_EP_KIND | USB_EP_ADDR)) |
+        ((before ^ write) & toggled) | (before & write & (USB_EP_CTR_RX | USB_EP_CTR_TX)));
+}
+
+static void test_bulk_reset_recovery(void) {
+    uint8_t reset[] = {0x21, 0xFF, 0, 0, 0, 0, 0, 0};
+    uint8_t clear[] = {0x02, 1, 0, 0, 0x81, 0, 0, 0};
+    uint16_t toggles = USB_EP_DTOG_RX | USB_EP_DTOG_TX;
+    uint16_t completions = USB_EP_CTR_RX | USB_EP_CTR_TX;
+    uint16_t old = 1u | toggles | completions | (USB_STAT_STALL << 4) | (USB_STAT_NAK << 12);
+    msc_test_setup();
+    msc_state = MSC_DISCARD_OUT_DATA;
+    msc_out_pending = 1;
+    USB_EPR(1) = old;
+    usb_handle_setup(reset);
+    assert(!msc_out_pending && msc_state == MSC_IDLE);
+    uint16_t next = ep_after_write(old, USB_EPR(1));
+    assert(next == (1u | toggles | (USB_STAT_STALL << 4) | (USB_STAT_VALID << 12)));
+    USB_EPR(1) = next;
+    usb_handle_setup(clear);
+    next = ep_after_write(next, USB_EPR(1));
+    assert(next == (1u | USB_EP_DTOG_RX | (USB_STAT_NAK << 4) | (USB_STAT_VALID << 12)));
+    clear[4] = 1;
+    USB_EPR(1) = next;
+    usb_handle_setup(clear);
+    next = ep_after_write(next, USB_EPR(1));
+    assert(next == (1u | (USB_STAT_NAK << 4) | (USB_STAT_VALID << 12)));
+}
+
 static void test_msc_read_error(void) {
     msc_test_setup();
     fail_read = reads + 1u;
@@ -690,6 +745,8 @@ int main(void) {
     test_msc_write_failure();
     test_msc_reset_during_write();
     test_msc_short_packets();
+    test_msc_rx_handoff();
+    test_bulk_reset_recovery();
     test_msc_read_error();
     test_usb_link_activity();
     test_failed_update_status_survives_cleanup();

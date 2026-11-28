@@ -1,5 +1,6 @@
 #include "scope.h"
 #include "scope_timer.h"
+#include "irq_guard.h"
 
 #include "board.h"
 #include "fpga.h"
@@ -22,12 +23,6 @@ enum {
     SCOPE_ANALOG_RANGE_SETTLE_MS = 2,
     // 1US and 2US are already decimated and need no buffer+1 alignment.
     SCOPE_FAST_ALIGN_TIMEBASE_MAX = 3,
-#if HW_TARGET_HW40
-    SCOPE_HW_SLOW_TIMEBASE_START = 21,
-#else
-    SCOPE_HW_SLOW_TIMEBASE_START = 18,
-#endif
-    SCOPE_SLOW_POINT_COUNT = 300,
 };
 
 enum {
@@ -41,9 +36,20 @@ enum {
 static uint16_t scope_frame_count;
 static uint16_t scope_wait_count;
 static uint16_t scope_error_count;
+#if LEGACY_RING_TRIGGER
+uint8_t scope_hw_ring_select(uint8_t ch, uint8_t level, uint8_t falling, uint8_t force) {
+    return fpga_ring_select(ch, level, falling, force);
+}
+uint8_t scope_hw_ring_hold_unfinished(void) {
+    return fpga_ring_hold_unfinished();
+}
+#endif
 static uint8_t scope_last_status;
 static volatile uint8_t scope_slow_irq_enabled;
-static volatile uint8_t scope_slow_samples[SCOPE_SLOW_POINT_COUNT * 2u];
+#if !HW_TARGET_HW40
+static volatile uint8_t scope_slow_first_tick;
+#endif
+static volatile uint8_t scope_slow_samples[SCOPE_SLOW_ROLL_MAX_POINTS * 2u];
 static volatile uint16_t scope_slow_write_index;
 static volatile uint16_t scope_slow_count;
 static volatile uint16_t scope_slow_seq;
@@ -207,49 +213,9 @@ static void scope_analog_begin(void) {
 #endif
 
 static uint32_t scope_span_for_timebase(uint8_t timebase) {
-    static const uint32_t timebase_unit_ns[] = {
-        5u, 10u, 20u, 50u, 100u, 200u, 500u,
-        1000u, 2000u, 5000u, 10000u, 20000u, 50000u,
-        100000u, 200000u, 500000u, 1000000u, 2000000u, 5000000u,
-        10000000u, 20000000u, 50000000u, 100000000u, 200000000u,
-        500000000u, 1000000000u,
-    };
-
-    if (timebase >= (uint8_t)(sizeof(timebase_unit_ns) / sizeof(timebase_unit_ns[0]))) {
-        timebase = 4;
-    }
-    if (timebase >= SCOPE_HW_SLOW_TIMEBASE_START) {
-        return 0x80000u;
-    }
-    return scope_hw_span_for_unit_ns(timebase_unit_ns[timebase]);
-}
-
-static uint16_t scope_slow_interval_ms_for_timebase(uint8_t timebase) {
-    static const uint32_t timebase_unit_ns[] = {
-        5u, 10u, 20u, 50u, 100u, 200u, 500u,
-        1000u, 2000u, 5000u, 10000u, 20000u, 50000u,
-        100000u, 200000u, 500000u, 1000000u, 2000000u, 5000000u,
-        10000000u, 20000000u, 50000000u, 100000000u, 200000000u,
-        500000000u, 1000000000u,
-    };
-    uint32_t div_ms;
-    uint32_t interval;
-
-    if (timebase >= (uint8_t)(sizeof(timebase_unit_ns) / sizeof(timebase_unit_ns[0]))) {
-        timebase = 19u;
-    }
-    div_ms = (timebase_unit_ns[timebase] + 50000u) / 100000u;
-    if (!div_ms) {
-        div_ms = 1u;
-    }
-    interval = (div_ms * 12u + SCOPE_SLOW_POINT_COUNT / 2u) / SCOPE_SLOW_POINT_COUNT;
-    if (!interval) {
-        interval = 1u;
-    }
-    if (interval > 60000u) {
-        interval = 60000u;
-    }
-    return (uint16_t)interval;
+    if (timebase >= SCOPE_TIMEBASE_COUNT) timebase = SCOPE_TIMEBASE_DEFAULT;
+    if (timebase >= SCOPE_SLOW_ROLL_TIMEBASE_START) return 0x80000u;
+    return scope_hw_span_for_unit_ns(scope_timebase_unit_ns[timebase]);
 }
 
 uint8_t scope_hw_enabled(void) {
@@ -270,7 +236,9 @@ void scope_hw_configure_channels(uint8_t timebase,
                                  uint8_t ch1_dc,
                                  uint8_t ch2_dc,
                                  uint16_t ch1_dac,
-                                 uint16_t ch2_dac) {
+                                 uint16_t ch2_dac,
+                                 uint8_t timer_roll) {
+    (void)timer_roll;
 #if SCOPE_HW_CAPTURE
     fpga_init_once();
     if (!fpga_ready()) {
@@ -319,6 +287,9 @@ void scope_hw_configure_channels(uint8_t timebase,
     (void)ch1_vdiv;
     (void)ch2_vdiv;
 #endif
+#if !HW_TARGET_HW40
+    if (timer_roll) return; // slow_start owns timing and the first arm.
+#endif
     fpga_write_scope_timing(scope_span_for_timebase(timebase));
     delay_ms(SCOPE_TIMING_SETTLE_MS);
 
@@ -333,8 +304,24 @@ void scope_hw_configure_channels(uint8_t timebase,
 }
 
 void scope_hw_configure(uint8_t timebase, uint8_t vdiv) {
-    scope_hw_configure_channels(timebase, vdiv, vdiv, 1, 1, 2048u, 2048u);
+    scope_hw_configure_channels(timebase, vdiv, vdiv, 1, 1, 2048u, 2048u, 0);
 }
+
+#if !HW_TARGET_HW40
+uint8_t scope_hw_roll_active(void) {
+    return scope_slow_irq_enabled;
+}
+
+// Called with IRQs masked immediately before starting one LCD scanline.
+uint8_t scope_hw_roll_lcd_window(void) {
+    if (!scope_slow_irq_enabled) return 1;
+    uint32_t phase = TMR_CNT(TMR1_BASE);
+    // 10 kHz counter: allow settling after arm and leave at least 400 us
+    // before the next sample. Check pending update last to catch rollover.
+    return phase >= 2u && phase + 4u < TMR_PR(TMR1_BASE) &&
+           fpga_capture_ready() && !(TMR_STS(TMR1_BASE) & 1u);
+}
+#endif
 
 void scope_hw_slow_stop(void) {
 #if SCOPE_HW_CAPTURE
@@ -347,15 +334,15 @@ void scope_hw_slow_stop(void) {
 
 void scope_hw_slow_start(uint8_t timebase) {
 #if SCOPE_HW_CAPTURE
-    uint16_t interval_ms = scope_slow_interval_ms_for_timebase(timebase);
+    uint16_t interval_ms = scope_roll_sample_ms(timebase);
     scope_timer_period_t period = scope_roll_period(scope_tmr1_hz(RCC_CFGR, RCC_CFGR2, RCC_MISC3), interval_ms);
 
     scope_hw_slow_stop();
-    __asm__ volatile("cpsid i" ::: "memory");
+    uint32_t mask = irq_save();
     scope_slow_write_index = 0;
     scope_slow_count = 0;
     ++scope_slow_seq;
-    __asm__ volatile("cpsie i" ::: "memory");
+    irq_restore(mask);
 
     fpga_init_once();
     if (!fpga_ready()) {
@@ -366,7 +353,11 @@ void scope_hw_slow_start(uint8_t timebase) {
 
     fpga_write_scope_timing(scope_span_for_timebase(timebase));
     delay_ms(SCOPE_TIMING_SETTLE_MS);
+#if HW_TARGET_HW40
     fpga_capture_latch();
+#else
+    scope_slow_first_tick = 1;
+#endif
 
     RCC_APB2ENR |= 1u << 11; // TMR1
     TMR_CTRL1(TMR1_BASE) = 0;
@@ -387,6 +378,7 @@ void scope_hw_slow_start(uint8_t timebase) {
 uint8_t scope_hw_slow_snapshot(uint8_t *ch1,
                                uint8_t *ch2,
                                uint16_t max_points,
+                               uint8_t force,
                                uint16_t *count,
                                uint16_t *seq) {
 #if SCOPE_HW_CAPTURE
@@ -399,23 +391,26 @@ uint8_t scope_hw_slow_snapshot(uint8_t *ch1,
         return 0;
     }
 
-    __asm__ volatile("cpsid i" ::: "memory");
+    // A tick after an unchanged check is observed on the next poll.
+    // On a change, read the sequence again together with its samples.
+    if (!force && *seq == scope_slow_seq) return 0;
+    uint32_t mask = irq_save();
     local_count = scope_slow_count;
     local_write = scope_slow_write_index;
     local_seq = scope_slow_seq;
     if (local_count > max_points) {
         local_count = max_points;
     }
-    start = scope_slow_count >= SCOPE_SLOW_POINT_COUNT ? local_write : 0u;
+    start = scope_slow_count >= SCOPE_SLOW_ROLL_MAX_POINTS ? local_write : 0u;
     for (uint16_t i = 0; i < local_count; ++i) {
         uint16_t src = (uint16_t)(start + i);
-        if (src >= SCOPE_SLOW_POINT_COUNT) {
-            src = (uint16_t)(src - SCOPE_SLOW_POINT_COUNT);
+        if (src >= SCOPE_SLOW_ROLL_MAX_POINTS) {
+            src = (uint16_t)(src - SCOPE_SLOW_ROLL_MAX_POINTS);
         }
         ch1[i] = scope_slow_samples[(uint16_t)(src * 2u)];
         ch2[i] = scope_slow_samples[(uint16_t)(src * 2u + 1u)];
     }
-    __asm__ volatile("cpsie i" ::: "memory");
+    irq_restore(mask);
 
     *count = local_count;
     *seq = local_seq;
@@ -424,6 +419,7 @@ uint8_t scope_hw_slow_snapshot(uint8_t *ch1,
     (void)ch1;
     (void)ch2;
     (void)max_points;
+    (void)force;
     (void)count;
     (void)seq;
     return 0;
@@ -442,7 +438,17 @@ void scope_hw_slow_irq_handler(void) {
     if (!scope_slow_irq_enabled) {
         return;
     }
+#if !HW_TARGET_HW40
+    if (scope_slow_first_tick) {
+        scope_slow_first_tick = 0;
+        fpga_legacy_roll_arm();
+        return;
+    }
+#endif
     if (!fpga_ready() || !fpga_capture_read_slow_point(sample)) {
+        // Do not join samples on either side of a missed timer tick.
+        scope_slow_count = 0;
+        scope_slow_write_index = 0;
         scope_last_status = SCOPE_STATUS_READ_ERROR;
         ++scope_error_count;
         return;
@@ -452,11 +458,11 @@ void scope_hw_slow_irq_handler(void) {
     scope_slow_samples[(uint16_t)(dst * 2u)] = sample[0];
     scope_slow_samples[(uint16_t)(dst * 2u + 1u)] = sample[1];
     ++dst;
-    if (dst >= SCOPE_SLOW_POINT_COUNT) {
+    if (dst >= SCOPE_SLOW_ROLL_MAX_POINTS) {
         dst = 0;
     }
     scope_slow_write_index = dst;
-    if (scope_slow_count < SCOPE_SLOW_POINT_COUNT) {
+    if (scope_slow_count < SCOPE_SLOW_ROLL_MAX_POINTS) {
         ++scope_slow_count;
     }
     ++scope_slow_seq;
@@ -490,6 +496,18 @@ void scope_hw_arm(void) {
     }
 #endif
 }
+
+#if HW_TARGET_HW40
+uint32_t scope_hw4_wait_ms(uint8_t ms) {
+    const uint32_t start = board_cycle_counter_read();
+    const uint32_t ticks = (clock_ahb_hz(RCC_CFGR, RCC_CFGR2, RCC_MISC3) / 1000u) * ms;
+    uint32_t elapsed;
+    do {
+        elapsed = board_cycle_counter_read() - start;
+    } while (elapsed < ticks);
+    return elapsed;
+}
+#endif
 
 uint8_t scope_hw_read_capture(uint8_t *dst, uint16_t len, uint8_t timebase) {
 #if SCOPE_HW_CAPTURE

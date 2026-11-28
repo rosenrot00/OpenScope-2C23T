@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 static void setup(void) {
     ui.scope_display = SCOPE_DISPLAY_YT;
@@ -136,11 +137,13 @@ static void test_window_bounds(void) {
     for (uint8_t timebase = 0; timebase < SCOPE_TIMEBASE_COUNT; ++timebase) {
         ui.scope_timebase = timebase;
         uint16_t visible = scope_visible_sample_count();
+        uint16_t guard = HW_TARGET_HW40 && timebase < SCOPE_SLOW_ROLL_TIMEBASE_START ? 2u : 0u;
+        uint16_t right = HW_TARGET_HW40 && timebase < 3u ? visible : visible - 1u;
         for (int16_t pos = -SCOPE_H_POS_LIMIT; pos <= SCOPE_H_POS_LIMIT; ++pos) {
             scope_h_pos = pos;
             scope_trigger_locked = 0;
             uint16_t start = scope_capture_window_start();
-            assert(start + visible <= SCOPE_SAMPLE_COUNT);
+            assert(start >= guard && start + right < SCOPE_SAMPLE_COUNT - guard);
             for (uint8_t ch = 0; ch < 2u; ++ch) {
                 ui.scope_trigger_source = (uint8_t)(ch + 1u);
                 for (uint8_t edge = 0; edge < 2u; ++edge) {
@@ -150,8 +153,8 @@ static void test_window_bounds(void) {
                         continue;
                     }
                     uint16_t hit = (uint16_t)(offset + scope_trigger_screen_sample_pos());
-                    assert(offset + visible <= SCOPE_SAMPLE_COUNT);
-                    assert(hit > 0 && hit < SCOPE_SAMPLE_COUNT);
+                    assert(offset >= guard && offset + right < SCOPE_SAMPLE_COUNT - guard);
+                    assert(hit > guard && hit < SCOPE_SAMPLE_COUNT - guard);
                     assert(scope_trigger_crossed(scope_capture_samples[(hit - 1u) * 2u + ch],
                                                  scope_capture_samples[hit * 2u + ch]));
                     scope_trigger_locked = 1;
@@ -162,10 +165,57 @@ static void test_window_bounds(void) {
             }
         }
         scope_trigger_locked = 1;
+        scope_trigger_offset = 0;
+        assert(scope_capture_window_start() == guard);
         scope_trigger_offset = SCOPE_SAMPLE_COUNT - 1u;
-        assert(scope_capture_window_start() == SCOPE_SAMPLE_COUNT - visible);
+        assert(scope_capture_window_start() == SCOPE_SAMPLE_COUNT - guard - 1u - right);
     }
 }
+
+#if HW_TARGET_HW40
+static void test_hw4_capture_edges(void) {
+    static const uint16_t points[] = {0, 1, 2, 3, 2045, 2046, 2047};
+    static const uint8_t timebases[] = {0, 1, 2, 10, 11, 12};
+    setup();
+    for (unsigned t = 0; t < sizeof(timebases); ++t) {
+        ui.scope_timebase = timebases[t];
+        for (uint8_t ch = 0; ch < 2; ++ch) {
+            ui.scope_trigger_source = ch + 1u;
+            for (uint8_t falling = 0; falling < 2; ++falling) {
+                uint8_t flat = falling ? 160 : 96, spike = falling ? 96 : 160;
+                ui.scope_trigger_edge = falling;
+                memset(scope_samples, flat, sizeof(scope_samples));
+                for (unsigned p = 0; p < sizeof(points)/sizeof(points[0]); ++p) {
+                    uint16_t i = points[p], offset = UINT16_MAX;
+                    uint8_t left = i < 4;
+                    scope_h_pos = left ? -SCOPE_H_POS_LIMIT : SCOPE_H_POS_LIMIT;
+                    scope_samples[2u*i + ch] = spike;
+                    // Index 2 is drawable, but 1->2 is not a valid pair for a crossing.
+                    uint8_t valid_edge = i == 3 || i == 2045;
+                    assert(scope_find_trigger_offset(scope_samples, &offset) == valid_edge);
+                    if (valid_edge) assert(offset + scope_trigger_screen_sample_pos() == i);
+                    else assert(offset == UINT16_MAX);
+
+                    scope_trigger_locked = 1;
+                    scope_trigger_offset = left ? 0 : SCOPE_SAMPLE_COUNT - 1u;
+                    scope_plot_window_t w = scope_plot_window();
+                    assert(scope_plot_raw(w, left ? 0 : 300, ch, 300, 1) ==
+                           ((i == 2 || i == 2045) ? spike : flat));
+                    if (i < 2 || i > 2045) {
+                        // Exercise both interpolated traces and min/max per pixel column.
+                        scope_column_t cols[33];
+                        scope_prepare_columns(cols, 33, w, ch, 100, 100, 32);
+                        int y = scope_scaled_sample_y(ch, flat, 100, 100, 0, UINT8_MAX);
+                        for (unsigned x = 0; x < 33; ++x)
+                            assert(cols[x].top == y && cols[x].bottom == y);
+                    }
+                    scope_samples[2u*i + ch] = flat;
+                }
+            }
+        }
+    }
+}
+#endif
 
 int main(void) {
     setup();
@@ -177,8 +227,10 @@ int main(void) {
     assert(scope_plot_raw(w, 5, 0, w.count * 10u, 1) == 120);
     assert(scope_plot_raw(w, 10, 0, w.count * 10u, 1) == 200);
     assert(scope_display_sample_raw(5, 0, 300) == 40);
-    w.start = SCOPE_SAMPLE_COUNT - w.count;
-    scope_samples[2u * (SCOPE_SAMPLE_COUNT - 1u)] = 37;
+    scope_trigger_locked = 1;
+    scope_trigger_offset = SCOPE_SAMPLE_COUNT - 1u;
+    w = scope_plot_window();
+    scope_samples[2u * (HW_TARGET_HW40 ? 2045u : 2047u)] = 37;
     assert(scope_plot_raw(w, 300, 0, 300, 1) == 37);
     assert(scope_mv_to_pixels(1000, 1000, 190) == 24);
     assert(scope_mv_to_pixels(-1000, 1000, 190) == -24);
@@ -187,6 +239,9 @@ int main(void) {
     test_incomplete_trigger_windows();
     test_auto_sweep();
     test_window_bounds();
+#if HW_TARGET_HW40
+    test_hw4_capture_edges();
+#endif
     puts("scope window regression tests passed");
     return 0;
 }

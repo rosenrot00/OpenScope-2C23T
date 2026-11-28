@@ -125,6 +125,9 @@ static volatile uint8_t usb_configured;
 static volatile uint8_t usb_suspended;
 static uint16_t usb_last_frame;
 static uint32_t usb_last_frame_ticks;
+#if SCOPE_RATE_PROBE
+static volatile uint32_t diag_susp, diag_quiet, diag_rst, diag_charge;
+#endif
 static uint8_t usb_ready;
 
 static volatile enum MscState msc_state;
@@ -305,14 +308,15 @@ static void ep_set_type(uint8_t ep, uint16_t type) {
 static void ep_set_tx_stat(uint8_t ep, uint8_t stat) {
     uint16_t reg = USB_EPR(ep);
     uint16_t desired = (uint16_t)((uint16_t)stat << 4);
-    USB_EPR(ep) = (uint16_t)((reg & USB_EPREG_MASK) |
+    // CTR flags are rc_w0: preserve both, including transfers racing the read.
+    USB_EPR(ep) = (uint16_t)((reg & USB_EPREG_MASK) | USB_EP_CTR_RX | USB_EP_CTR_TX |
                              ((reg ^ desired) & USB_EP_STAT_TX));
 }
 
 static void ep_set_rx_stat(uint8_t ep, uint8_t stat) {
     uint16_t reg = USB_EPR(ep);
     uint16_t desired = (uint16_t)((uint16_t)stat << 12);
-    USB_EPR(ep) = (uint16_t)((reg & USB_EPREG_MASK) |
+    USB_EPR(ep) = (uint16_t)((reg & USB_EPREG_MASK) | USB_EP_CTR_RX | USB_EP_CTR_TX |
                              ((reg ^ desired) & USB_EP_STAT_RX));
 }
 
@@ -326,6 +330,33 @@ static void ep_clear_rx_ctr(uint8_t ep) {
     uint16_t reg = USB_EPR(ep);
     USB_EPR(ep) = (uint16_t)((reg & USB_EPREG_MASK & ~USB_EP_CTR_RX) |
                              USB_EP_CTR_TX);
+}
+
+static void msc_bulk_reset(void) {
+    msc_abort_transfer();
+    uint16_t reg = USB_EPR(1);
+    uint16_t tx = (reg & USB_EP_STAT_TX) == (USB_STAT_STALL << 4) ?
+        USB_STAT_STALL : USB_STAT_NAK;
+    uint16_t rx = (reg & USB_EP_STAT_RX) == (USB_STAT_STALL << 12) ?
+        USB_STAT_STALL : USB_STAT_VALID;
+    // Drop stale completions/IN data, but BOT reset must preserve HALT and
+    // the DATA toggles. CLEAR_FEATURE from the host resets each toggle later.
+    USB_EPR(1) = (uint16_t)((reg & (USB_EP_TYPE | USB_EP_KIND | USB_EP_ADDR)) |
+        ((reg ^ (tx << 4)) & USB_EP_STAT_TX) | ((reg ^ (rx << 12)) & USB_EP_STAT_RX));
+}
+
+static void msc_clear_bulk_halt(uint16_t addr) {
+    uint16_t reg = USB_EPR(1);
+    uint16_t mask = addr == 0x81u ? USB_EP_STAT_TX : USB_EP_STAT_RX;
+    uint16_t shift = addr == 0x81u ? 4u : 12u;
+    uint16_t desired = reg & mask;
+    uint16_t toggle = addr == 0x81u ? USB_EP_DTOG_TX : USB_EP_DTOG_RX;
+    if (desired == (uint16_t)(USB_STAT_STALL << shift)) {
+        uint8_t rx_free = !msc_out_pending && (!raw_flush_pending || raw_flush_epoch != msc_io_epoch);
+        desired = (uint16_t)((addr == 0x01u && rx_free ? USB_STAT_VALID : USB_STAT_NAK) << shift);
+    }
+    USB_EPR(1) = (uint16_t)((reg & USB_EPREG_MASK) | USB_EP_CTR_RX | USB_EP_CTR_TX |
+        ((reg ^ desired) & mask) | (reg & toggle));
 }
 
 static void ep0_send_next(void) {
@@ -1933,6 +1964,8 @@ static void msc_start_sector_flush(void) {
 
 // One packet or one flash step per poll; OUT stays NAKed until its buffer is free.
 static void msc_storage_poll(void) {
+    if (!msc_out_pending && !raw_flush_pending) return;
+    uint8_t rearm_out = 0;
     uint32_t enabled = cdc_pause_usb_irq();
     if (raw_flush_pending) {
         w25q_write_status_t status = w25q_write_sector_poll();
@@ -1946,6 +1979,7 @@ static void msc_storage_poll(void) {
         if (raw_flush_epoch != msc_io_epoch) {
             raw_write_loaded = 0;
         } else {
+            rearm_out = 1;
             if (status != W25Q_WRITE_DONE) raw_write_failed = 1;
             if (!msc_discard_remaining) msc_finish_write();
         }
@@ -1980,9 +2014,14 @@ static void msc_storage_poll(void) {
             if (msc_state == MSC_IDLE) msc_handle_cbw(msc_out_packet, msc_out_len);
             msc_out_pos = msc_out_len;
         }
-        if (msc_out_pos == msc_out_len) msc_out_pending = 0;
+        if (msc_out_pos == msc_out_len) {
+            msc_out_pending = 0;
+            rearm_out = 1;
+        }
     }
-    if (!msc_out_pending && !raw_flush_pending) ep_set_rx_stat(1, USB_STAT_VALID);
+    // Hand the single OUT buffer back only after consuming its packet.
+    // An idle poll may run after USB accepted a packet but before ep1_out().
+    if (rearm_out && !msc_out_pending && !raw_flush_pending) ep_set_rx_stat(1, USB_STAT_VALID);
     cdc_restore_usb_irq(enabled);
 }
 
@@ -2018,14 +2057,24 @@ static void cdc_restore_usb_irq(uint32_t enabled) {
 }
 
 static void usb_link_poll(void) {
+#if SCOPE_RATE_PROBE
+    static uint8_t prev_charge;
+    if (prev_charge != battery_is_charging()) {
+        prev_charge = battery_is_charging();
+        ++diag_charge;
+    }
+#endif
     uint32_t enabled = cdc_pause_usb_irq();
     uint16_t frame = USB_FNR & 0x07FFu;
-    uint32_t now = board_cycle_counter_read();
+    uint32_t now = board_wall_cycles();
     if (frame != usb_last_frame) {
         usb_last_frame = frame;
         usb_last_frame_ticks = now;
         usb_suspended = 0;
     } else if ((uint32_t)(now - usb_last_frame_ticks) >= USB_LINK_QUIET_CYCLES) {
+#if SCOPE_RATE_PROBE
+        if (!usb_suspended) ++diag_quiet;
+#endif
         // No VBUS input is available: an advancing SOF frame is our host link.
         // Preserve SET_CONFIGURATION so host suspend/resume does not lose it.
         usb_suspended = 1;
@@ -2256,6 +2305,47 @@ static void handle_cdc_rx_command(const char *cmd) {
                 break;
             }
         }
+#if SCOPE_RATE_PROBE
+#if LEGACY_RING_TRIGGER
+    } else if ((arg=cdc_match_prefix(cmd,"BENCH:RING?")) != 0 && cdc_command_end(arg)) {
+        extern void ui_scope_bench_ring(void);
+        ui_scope_bench_ring();
+    } else if ((arg = cdc_match_prefix(cmd, "BENCH:ORIGIN:")) != 0 &&
+               (*arg == '0' || *arg == '1') && cdc_command_end(arg+1)) {
+        extern void ui_scope_bench_origin(uint8_t ring);
+        ui_scope_bench_origin(*arg == '1');
+#endif
+    } else if ((arg = cdc_match_prefix(cmd, "BENCH:TRIG?")) != 0 && cdc_command_end(arg)) {
+        extern void ui_scope_bench_trigger(void);
+        ui_scope_bench_trigger();
+    } else if ((arg = cdc_match_prefix(cmd, "BENCH:LINK?")) != 0 && cdc_command_end(arg)) {
+        uint32_t vals[] = {TMR_CNT(TMR2_BASE), TMR_PR(TMR2_BASE), diag_susp, diag_quiet, diag_rst, diag_charge};
+        char line[96];
+        uint16_t n = 0;
+        for (const char *p = "$LINK"; *p; ++p) line[n++] = *p;
+        for (unsigned i = 0; i < sizeof(vals)/sizeof(vals[0]); ++i) {
+            line[n++] = ',';
+            n = cdc_append_u32(line, n, vals[i]);
+        }
+        line[n++] = '\r'; line[n++] = '\n';
+        usb_cdc_send_bytes((const uint8_t *)line, n);
+    } else if ((arg = cdc_match_prefix(cmd, "BENCH:RAW")) != 0 &&
+               (*arg == '1' || *arg == '2') && cdc_command_end(arg+1)) {
+        extern void ui_scope_bench_raw(uint8_t ch);
+        ui_scope_bench_raw((uint8_t)(*arg-'1'));
+#endif
+    } else if ((arg = cdc_match_prefix(cmd, "SCOPE:FREQ?")) != 0 && cdc_command_end(arg)) {
+        char line[34];
+        uint16_t n = 0;
+        for (const char *p = "$FREQ"; *p; ++p) line[n++] = *p;
+        for (uint8_t ch = 0; ch < 2; ++ch) {
+            char value[12];
+            ui_scope_frequency_text(value, ch);
+            line[n++] = ',';
+            for (const char *p = value; *p; ++p) line[n++] = *p;
+        }
+        line[n++] = '\r'; line[n++] = '\n';
+        usb_cdc_send_bytes((const uint8_t *)line, n);
     } else if ((arg = cdc_match_prefix(cmd, "VER?")) != 0 && cdc_command_end(arg)) {
         // Replies $VER,<version>,<hardware>
         cdc_send_identity();
@@ -2397,8 +2487,8 @@ static void usb_handle_setup(const uint8_t *setup) {
         if (req == 0xFE && len == 1u) {
             msc_small[0] = 0;
             ep0_send(msc_small, 1, len);
-        } else if (req == 0xFF) {
-            msc_abort_transfer();
+        } else if (req == 0xFF && bm == 0x21 && !value && !index && !len && usb_configured) {
+            msc_bulk_reset();
             ep0_send_zlp();
         } else if (req == 0x20) {
             if (len > 0) {
@@ -2451,7 +2541,7 @@ static void usb_handle_setup(const uint8_t *setup) {
         usb_configured = (uint8_t)value;
         usb_suspended = 0;
         usb_last_frame = USB_FNR & 0x07FFu;
-        usb_last_frame_ticks = board_cycle_counter_read();
+        usb_last_frame_ticks = board_wall_cycles();
         ep_set_type(1, USB_EP_TYPE_BULK);
         pma_set_tx(1, USB_EP1_TX, 0);
         pma_set_rx(1, USB_EP1_RX, USB_EP1_SIZE);
@@ -2481,6 +2571,11 @@ static void usb_handle_setup(const uint8_t *setup) {
         ep0_send(msc_small, 2, len);
         break;
     case 0x01:
+        if (bm == 0x02 && !value && !len && (index == 0x81u || index == 0x01u) && usb_configured) {
+            msc_clear_bulk_halt(index);
+        }
+        ep0_send_zlp();
+        break;
     case 0x03:
         ep0_send_zlp();
         break;
@@ -2693,11 +2788,17 @@ void USB_LP_CAN1_RX0_IRQHandler(void) {
     uint8_t budget = 8;
     while (budget-- && ((istr = USB_ISTR) & (USB_ISTR_CTR | USB_ISTR_RESET | USB_ISTR_SUSP | USB_ISTR_WKUP))) {
         if (istr & USB_ISTR_RESET) {
+#if SCOPE_RATE_PROBE
+            ++diag_rst;
+#endif
             USB_ISTR = (uint16_t)~USB_ISTR_RESET;
             usb_reset_core();
             continue;
         }
         if (istr & USB_ISTR_SUSP) {
+#if SCOPE_RATE_PROBE
+            ++diag_susp;
+#endif
             USB_ISTR = (uint16_t)~USB_ISTR_SUSP;
             usb_suspended = 1;
         }
@@ -2705,7 +2806,7 @@ void USB_LP_CAN1_RX0_IRQHandler(void) {
             USB_ISTR = (uint16_t)~USB_ISTR_WKUP;
             usb_suspended = 0;
             usb_last_frame = USB_FNR & 0x07FFu;
-            usb_last_frame_ticks = board_cycle_counter_read();
+            usb_last_frame_ticks = board_wall_cycles();
         }
         if (istr & USB_ISTR_CTR) {
             uint8_t ep = (uint8_t)(istr & 0x0Fu);

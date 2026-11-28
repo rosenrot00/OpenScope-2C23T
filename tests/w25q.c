@@ -177,7 +177,7 @@ void gpio_config_mask(uint32_t base, uint16_t mask, uint8_t cfg) {
     (void)cfg;
 }
 
-uint32_t board_cycle_counter_read(void) {
+uint32_t board_wall_cycles(void) {
     uint32_t value = cycles;
     cycles += cycle_step;
     return value;

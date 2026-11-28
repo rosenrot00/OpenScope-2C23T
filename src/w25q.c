@@ -247,7 +247,7 @@ uint8_t w25q_write_sector_start(uint32_t sector_addr, const uint8_t *src) {
     write_address = sector_addr;
     write_offset = 0;
     write_phase = W25Q_WAIT_INITIAL;
-    write_wait_start = board_cycle_counter_read();
+    write_wait_start = board_wall_cycles();
     write_status = W25Q_WRITE_BUSY;
     return 1;
 }
@@ -263,7 +263,7 @@ w25q_write_status_t w25q_write_sector_poll(void) {
     if (status & 1u) {
         uint32_t budget = write_phase == W25Q_WAIT_PAGE ?
             W25Q_PAGE_TIMEOUT_CYCLES : W25Q_ERASE_TIMEOUT_CYCLES;
-        if ((uint32_t)(board_cycle_counter_read() - write_wait_start) >= budget) {
+        if ((uint32_t)(board_wall_cycles() - write_wait_start) >= budget) {
             return w25q_write_finish(W25Q_WRITE_ERROR);
         }
         return W25Q_WRITE_BUSY;
@@ -274,7 +274,7 @@ w25q_write_status_t w25q_write_sector_poll(void) {
             return w25q_write_finish(W25Q_WRITE_ERROR);
         }
         write_phase = W25Q_WAIT_ERASE;
-        write_wait_start = board_cycle_counter_read();
+        write_wait_start = board_wall_cycles();
         return W25Q_WRITE_BUSY;
     }
 
@@ -293,7 +293,7 @@ w25q_write_status_t w25q_write_sector_poll(void) {
                 return w25q_write_finish(W25Q_WRITE_ERROR);
             }
             write_phase = W25Q_WAIT_PAGE;
-            write_wait_start = board_cycle_counter_read();
+            write_wait_start = board_wall_cycles();
             return W25Q_WRITE_BUSY;
         }
     }

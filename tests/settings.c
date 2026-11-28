@@ -120,8 +120,12 @@ static void test_signed_page_is_kept(void) {
     flash[0] = SETTINGS_PAGE_MAGIC;
     record_count = 0;
     put_u32(SETTINGS_STATE_SIGGEN_FREQ_LO, 4242u);
+    put_record(SETTINGS_STATE_SCOPE_CORE, (3u << 10) | (1u << 9) | (1u << 12));
+    put_record(SETTINGS_STATE_SCOPE_TRIGGER, 213);
     assert(settings_load(&settings));
     assert(settings.siggen_freq_hz == 4242u);
+    assert(settings.scope_trigger_mode == 3 && settings.scope_trigger_source == 2 &&
+           settings.scope_trigger_edge == 1 && settings.scope_trigger_level == 213);
 
     // And an unsigned page must fall back to defaults, not to those records.
     flash[0] = 0xFFFFFFFFu;

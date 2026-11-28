@@ -27,7 +27,6 @@ enum {
     LIVE_BEEP_VOLUME_PERCENT = 70,
     STARTUP_BEEP_MS = 55,
     SHUTDOWN_BEEP_MS = 70,
-    STARTUP_INPUT_SETTLE_MS = 200,
 };
 
 static void shutdown_now(uint8_t beep) {
@@ -43,7 +42,7 @@ static void shutdown_now(uint8_t beep) {
     board_power_off();
 }
 
-static void dmm_beep_service(uint8_t elapsed_ms) {
+static void dmm_beep_service(uint32_t elapsed_ms) {
     uint8_t dmm_beep_seen;
     uint8_t buzzer_on = 0;
     uint8_t force_full = 0;
@@ -120,10 +119,7 @@ static void dmm_beep_service(uint8_t elapsed_ms) {
         }
 
         if (live_beep_hold_ms) {
-            live_beep_phase_ms = (uint16_t)(live_beep_phase_ms + elapsed_ms);
-            if (live_beep_phase_ms >= LIVE_BEEP_PERIOD_MS) {
-                live_beep_phase_ms = (uint16_t)(live_beep_phase_ms % LIVE_BEEP_PERIOD_MS);
-            }
+            live_beep_phase_ms = (uint16_t)((live_beep_phase_ms + elapsed_ms) % LIVE_BEEP_PERIOD_MS);
         } else {
             live_beep_phase_ms = 0;
         }
@@ -172,8 +168,6 @@ static void dmm_beep_service(uint8_t elapsed_ms) {
 }
 
 int main(void) {
-    uint16_t input_settle_ms = STARTUP_INPUT_SETTLE_MS;
-
     board_init();
     siggen_shutdown();
     battery_init();
@@ -189,19 +183,24 @@ int main(void) {
     board_backlight_set(1);
     load_counter_init();
     ui_beep_ms = STARTUP_BEEP_MS;
+    uint32_t last_tick = board_millis(), last_beep = last_tick;
 
     while (1) {
         uint32_t active_start = load_counter_read();
+        uint32_t now = board_millis();
+        uint32_t elapsed_ms = now - last_tick;
+        last_tick = now;
         if (dmm_poll()) {
             dmm_beep_service(0);
             ui_dmm_measurement_updated();
             ui_dmm_send_usb_telemetry();
         }
-        uint32_t events = input_pressed_events();
-        if (events && !input_settle_ms) {
-            if (events & KEY_POWER) {
-                shutdown_now(1);
-            }
+        uint32_t events = input_take_event();
+        if (events & KEY_POWER) shutdown_now(1);
+        dmm_tick(elapsed_ms);
+        // Account for the previous interval before a key starts a new timeout.
+        ui_tick(elapsed_ms);
+        if (events) {
             ui_handle_keys(events);
             if (events & KEY_REPEAT) {
                 ui_beep_ms = 0;
@@ -211,8 +210,7 @@ int main(void) {
                 ui_beep_ms = KEY_BEEP_MS;
             }
             dmm_beep_service(0);
-        } else {
-            ui_tick(20);
+            last_beep = board_millis();
         }
         if (ui_auto_sleep_due()) {
             shutdown_now(0);
@@ -221,17 +219,18 @@ int main(void) {
         uint32_t active_ticks = load_counter_elapsed(active_start, load_counter_read());
 
         uint32_t idle_start = load_counter_read();
-        for (uint8_t i = 0; i < 20u; ++i) {
+        uint32_t idle_ms = board_millis();
+        do {
             usb_msc_poll();
-            delay_ms(1);
-            dmm_beep_service(1);
-        }
-        dmm_tick(20);
-        if (input_settle_ms > 20u) {
-            input_settle_ms = (uint16_t)(input_settle_ms - 20u);
-        } else {
-            input_settle_ms = 0;
-        }
+#if !HW_TARGET_HW40
+            lcd_service_pending_rows();
+#endif
+            now = board_millis();
+            dmm_beep_service(now - last_beep);
+            last_beep = now;
+            if (input_event_pending() || now - idle_ms >= 20u) break;
+            board_idle_wait();
+        } while (1);
         uint32_t idle_ticks = load_counter_elapsed(idle_start, load_counter_read());
         ui_set_load_sample(active_ticks, idle_ticks);
     }

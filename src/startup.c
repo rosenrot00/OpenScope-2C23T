@@ -17,6 +17,7 @@ void EXTI4_IRQHandler(void);
 void EXTI9_5_IRQHandler(void);
 void USB_LP_CAN1_RX0_IRQHandler(void);
 void TMR1_UP_IRQHandler(void);
+void TMR2_IRQHandler(void);
 void USART3_IRQHandler(void);
 void power_key_irq_handler(void);
 void fpga_capture_ready_irq_handler(void);
@@ -44,7 +45,9 @@ void (*const vector_table[128])(void) = {
     [39] = EXTI9_5_IRQHandler,
     [40] = Default_Handler,
     [41] = TMR1_UP_IRQHandler,
-    [42 ... 54] = Default_Handler,
+    [42 ... 43] = Default_Handler,
+    [44] = TMR2_IRQHandler,
+    [45 ... 54] = Default_Handler,
     [55] = USART3_IRQHandler,
     [56 ... 127] = Default_Handler,
 };

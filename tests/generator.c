@@ -46,7 +46,8 @@ boot_export_result_t usb_msc_export_bootloader(const char *version,
 }
 
 void scope_hw_configure_channels(uint8_t tb, uint8_t r0, uint8_t r1,
-                                 uint8_t dc0, uint8_t dc1, uint16_t dac0, uint16_t dac1) {
+                                 uint8_t dc0, uint8_t dc1, uint16_t dac0, uint16_t dac1, uint8_t timer_roll) {
+    (void)timer_roll;
     (void)r0; (void)r1; (void)dc0; (void)dc1; (void)dac0; (void)dac1;
     fpga_write_scope_timing(50000u + tb);
 }
@@ -79,7 +80,8 @@ uint8_t scope_hw_capture_point(uint8_t sample[2], uint8_t tb) {
     (void)sample; (void)tb; return 0;
 }
 uint8_t scope_hw_slow_snapshot(uint8_t *ch1, uint8_t *ch2, uint16_t max,
-                               uint16_t *count, uint16_t *seq) {
+                               uint8_t force, uint16_t *count, uint16_t *seq) {
+    (void)force;
     (void)ch1; (void)ch2; (void)max; (void)count; (void)seq; return 0;
 }
 
@@ -105,6 +107,8 @@ const char *dmm_status_text(void) { return ""; }
 uint8_t dmm_reading_is_real(void) { return 0; }
 uint8_t dmm_live_wire_active(void) { return 0; }
 void lcd_render(lcd_render_fn_t fn, void *ctx) { (void)fn; (void)ctx; }
+void lcd_defer_panel(uint8_t defer) { (void)defer; }
+void lcd_flush_pending(void) {}
 void lcd_region(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1, lcd_render_fn_t fn, void *ctx) {
     (void)x0; (void)y0; (void)x1; (void)y1; (void)fn; (void)ctx;
 }
@@ -132,7 +136,7 @@ uint8_t lcd_collecting(void) { return 0; }
 void lcd_mark_dirty(uint16_t x, uint16_t y, uint16_t w, uint16_t h) { (void)x; (void)y; (void)w; (void)h; }
 void lcd_pixel(int16_t x, int16_t y, uint16_t color) { (void)x; (void)y; (void)color; }
 uint32_t load_counter_read(void) { return 0; }
-uint32_t board_cycle_counter_read(void) { return 0; }
+uint32_t board_wall_cycles(void) { return 0; }
 uint32_t load_counter_elapsed(uint32_t start, uint32_t end) { return end - start; }
 void battery_update(void) {}
 void battery_update_charging_status(void) {}
@@ -196,6 +200,23 @@ static void test_mode_switches(void) {
         gen_apply();
         assert(tuning_word && gen_output_applied);
     }
+}
+
+static void test_arbitrary_wave_focus(void) {
+    setup();
+    for (available_files = 0; available_files <= 1; ++available_files) {
+        file_load_ok = 1;
+        for (int dir = -1; dir <= 1; dir += 2) {
+            ui.gen_param = GEN_PARAM_WAVE;
+            ui.gen_wave = dir < 0 ? SIGGEN_WAVE_DC : SIGGEN_WAVE_SAW;
+            gen_adjust_current_value(dir, 0);
+            assert(ui.gen_wave == SIGGEN_WAVE_ARBITRARY && ui.gen_param == GEN_PARAM_WAVE);
+            assert(arb_loaded == available_files);
+            gen_adjust_current_value(dir, 0);
+            assert(ui.gen_wave == (dir < 0 ? SIGGEN_WAVE_SAW : SIGGEN_WAVE_DC));
+        }
+    }
+    available_files = 2;
 }
 
 static void test_failed_csv(void) {
@@ -341,6 +362,130 @@ static void test_bode_units(void) {
     ui_math_menu_visible = 0;
     ui.mode = UI_MODE_GEN;
     siggen_shutdown();
+}
+
+static void test_scope_vertical_keys(void) {
+    setup();
+    ui.mode = UI_MODE_SCOPE;
+    ui_math_menu_visible = 0;
+    const uint32_t panel_up = KEY_DOWN;
+    const uint32_t panel_down = KEY_UP;
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        ui.active_ch = ch + 1;
+        scope_open_move_mode();
+        scope_ch_pos[0] = scope_ch_pos[1] = 0;
+        int16_t base = scope_channel_center(scope_channel_base_center_for(ch), ch);
+        scope_reset_move_positions();
+        assert(!strcmp(scope_y_pos_label(), "+0MV"));
+        base = scope_channel_center(scope_channel_base_center_for(ch), ch);
+        ui_handle_keys(panel_down);
+        assert(scope_y_pos_label()[0] == '-');
+        assert(scope_channel_center(scope_channel_base_center_for(ch), ch) == base + 1);
+        ui_handle_keys(panel_up);
+        ui_handle_keys(panel_up | KEY_REPEAT);
+        assert(scope_y_pos_label()[0] == '+');
+        assert(scope_channel_center(scope_channel_base_center_for(ch), ch) == base - 1);
+        assert(!scope_ch_pos[1u - ch]);
+        ui_dispatch_keys(KEY_DOWN, 0);
+        assert(!strcmp(scope_y_pos_label(), "+0MV"));
+        ui_dispatch_keys(KEY_UP, 0);
+        assert(scope_channel_center(scope_channel_base_center_for(ch), ch) == base - 1);
+        assert(!scope_h_pos);
+
+        if (ch == 0) scope_close_move_mode();
+        else scope_clear_menus(); // Same menu state as after the timeout.
+        const uint32_t arrows[] = {KEY_UP, KEY_DOWN, KEY_UP | KEY_REPEAT, KEY_DOWN | KEY_REPEAT};
+        for (unsigned i = 0; i < sizeof(arrows) / sizeof(arrows[0]); ++i) {
+            for (uint8_t panel = 0; panel <= 1; ++panel) {
+                ui_dispatch_keys(arrows[i], panel);
+                assert(scope_channel_center(scope_channel_base_center_for(ch), ch) == base - 1);
+                assert(!scope_ch_pos[1u - ch]);
+                assert(!scope_any_menu_open());
+            }
+        }
+
+        ui.scope_trigger_source = ch + 1;
+        ui.active_ch = 2u - ch; // Trigger conversion belongs to its source, not the active trace.
+        scope_open_trigger_menu(SCOPE_PARAM_TRIG_LEVEL);
+        scope_vdiv_ch[1u - ch] = 8;
+        scope_vdiv_ch[ch] = 5;
+        scope_probe_x10[ch] = 0;
+        ui.scope_trigger_level = 213;
+        assert(!strcmp(scope_trigger_level_label(), "+3.2V"));
+        ui_handle_keys(panel_up);
+        assert(!strcmp(scope_trigger_level_label(), "+3.3V"));
+        ui_handle_keys(panel_up | KEY_REPEAT);
+        assert(!strcmp(scope_trigger_level_label(), "+3.4V"));
+        ui_handle_keys(panel_down);
+        assert(!strcmp(scope_trigger_level_label(), "+3.3V"));
+        ui.scope_trigger_level = 128;
+        ui_handle_keys(panel_down);
+        assert(!strcmp(scope_trigger_level_label(), "-0.1V"));
+        ui_handle_keys(panel_up);
+        assert(ui.scope_trigger_level == 128 && !strcmp(scope_trigger_level_label(), "+0.0V"));
+        ui_dispatch_keys(KEY_UP, 0);
+        assert(!strcmp(scope_trigger_level_label(), "+0.1V"));
+        assert(scope_scaled_sample_y(ch, ui.scope_trigger_level, 110, 160, 20, 200) < 110);
+        ui_dispatch_keys(KEY_DOWN, 0);
+        assert(ui.scope_trigger_level == 128);
+
+        scope_vdiv_ch[ch] = 8;
+        scope_probe_x10[ch] = 1;
+        ui_handle_keys(panel_up);
+        assert(ui.scope_trigger_level == 129 && !strcmp(scope_trigger_level_label(), "+3.8V"));
+        ui_handle_keys(panel_down);
+        assert(ui.scope_trigger_level == 128);
+        ui.scope_trigger_level = SCOPE_TRIGGER_RAW_MIN;
+        ui_handle_keys(panel_down);
+        assert(ui.scope_trigger_level == SCOPE_TRIGGER_RAW_MIN);
+        ui.scope_trigger_level = SCOPE_TRIGGER_RAW_MAX;
+        ui_handle_keys(panel_up);
+        assert(ui.scope_trigger_level == SCOPE_TRIGGER_RAW_MAX);
+    }
+    scope_clear_menus();
+}
+
+static void test_free_trigger_keys(void) {
+    setup();
+    ui.mode = UI_MODE_SCOPE;
+    ui.scope_trigger_source = 2;
+    ui.scope_trigger_edge = 1;
+    ui.scope_trigger_level = 213;
+    ui.scope_trigger_mode = SCOPE_TRIGGER_SINGLE;
+    scope_open_trigger_menu(SCOPE_PARAM_TRIG_TYPE);
+    ui_handle_keys(KEY_OK);
+    assert(!ui.running && ui.scope_trigger_mode == SCOPE_TRIGGER_SINGLE);
+    ui_handle_keys(KEY_OK);
+    assert(ui.running && ui.scope_trigger_mode == SCOPE_TRIGGER_SINGLE);
+    ui_handle_keys(KEY_UP);
+    assert(ui.scope_trigger_mode == SCOPE_TRIGGER_FREE && !strcmp(scope_trigger_chip_label(), "FREE"));
+    scope_ch_enabled[1] = 0;
+    ui_handle_keys(KEY_MOVE);
+    ui_handle_keys(KEY_F2);
+    ui_handle_keys(KEY_F4);
+    ui_handle_keys(KEY_AUTO);
+    ui_handle_keys(KEY_LEFT);
+    ui_handle_keys(KEY_RIGHT);
+    assert(ui.scope_param == SCOPE_PARAM_TRIG_TYPE);
+    scope_close_trigger_menu();
+    scope_open_trigger_menu(SCOPE_PARAM_TRIG_LEVEL);
+    assert(ui.scope_param == SCOPE_PARAM_TRIG_TYPE && !scope_ch_enabled[1]);
+    ui_handle_keys(KEY_UP);
+    assert(ui.scope_trigger_mode == SCOPE_TRIGGER_AUTO && ui.scope_trigger_source == 2);
+    assert(ui.scope_trigger_edge == 1 && ui.scope_trigger_level == 213);
+    scope_clear_menus();
+    scope_open_cursor_menu();
+    ui.scope_cursor_mode = SCOPE_CURSOR_TIME;
+    ui.scope_cursor_menu_sel = SCOPE_CURSOR_MENU_MODE;
+    ui_handle_keys(KEY_OK);
+    assert(!ui.running && ui.scope_cursor_mode == SCOPE_CURSOR_TIME);
+    ui_handle_keys(KEY_UP);
+    assert(ui.scope_cursor_mode == SCOPE_CURSOR_LEVEL);
+    ui_handle_keys(KEY_OK);
+    assert(ui.running && ui.scope_cursor_mode == SCOPE_CURSOR_LEVEL);
+    ui_handle_keys(KEY_DOWN);
+    assert(ui.scope_cursor_mode == SCOPE_CURSOR_TIME);
+    scope_clear_menus();
 }
 
 static void test_mode_menu_keys(void) {
@@ -648,6 +793,7 @@ int main(void) {
     assert(buffer_writes == 1 && timing_writes == 1);
     test_mode_switches();
     test_generator_resumes_after_dmm();
+    test_arbitrary_wave_focus();
     test_failed_csv();
     test_deferred_uploads();
     test_bode_ownership();
@@ -661,6 +807,18 @@ int main(void) {
     test_full_render_clears_on_scene_change();
     test_remote_mode_change_repaints();
     test_remote_generator_control();
+    test_scope_vertical_keys();
+    test_free_trigger_keys();
+    setup();
+    ui.mode = UI_MODE_SCOPE;
+    ui.running = 0;
+    ui.scope_channel_menu = 1;
+    ui.scope_move_menu_ms = 5000;
+    ui_tick(4963);
+    ui_tick(36);
+    assert(ui.scope_channel_menu && ui.scope_move_menu_ms == 1);
+    ui_tick(1);
+    assert(!scope_any_menu_open());
     printf("generator: mode transitions, CSV failures, deferred uploads, Bode ownership, waveforms and remote control passed (HW4=%d)\n", HW_TARGET_HW40);
     return 0;
 }

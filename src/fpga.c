@@ -2,6 +2,7 @@
 
 #include "app_config.h"
 #include "board.h"
+#include "clock_tree.h"
 #include "fpga_bitstream.h"
 #include "fpga_clock.h"
 #include "hw.h"
@@ -139,6 +140,32 @@ static uint8_t fpga_hw4_parallel_read_byte(void) {
     return (uint8_t)(GPIO_IDR(GPIOC_BASE) & FPGA_HW4_BUS_MASK);
 }
 
+#if HW4_PB3_STOCK_READ
+static void fpga_hw4_read_timer_init(void) {
+    RCC_APB1ENR |= 1u << 5; // TMR7, reserved for the HW4 read-clock experiment
+    TMR_CTRL1(TMR7_BASE) = 0;
+    TMR_IDEN(TMR7_BASE) = 0;
+    TMR_PR(TMR7_BASE) = 0xffffu;
+    TMR_PSC(TMR7_BASE) = 239u; // Same divider as stock 2.1.0 at 0x08008370
+    TMR_EG(TMR7_BASE) = 1u;
+    TMR_STS(TMR7_BASE) = 0;
+    TMR_CTRL1(TMR7_BASE) = 1u;
+}
+
+static inline void fpga_hw4_wait_read_tick(void) {
+    TMR_CNT(TMR7_BASE) = 0;
+    while (TMR_CNT(TMR7_BASE) == 0u) {}
+}
+
+static uint8_t fpga_hw4_capture_read_byte_timed(void) {
+    gpio_clear(GPIOB_BASE, FPGA_HW4_CLK_PIN);
+    fpga_hw4_wait_read_tick();
+    gpio_set(GPIOB_BASE, FPGA_HW4_CLK_PIN);
+    fpga_hw4_wait_read_tick();
+    return (uint8_t)GPIO_IDR(GPIOC_BASE);
+}
+#endif
+
 static void fpga_hw4_post_config_flush(void) {
     gpio_clear(GPIOB_BASE, FPGA_HW4_MOSI_PIN);
     gpio_set(GPIOA_BASE, FPGA_HW4_SELECT_PIN);
@@ -191,7 +218,14 @@ static void fpga_hw4_write_timing_frame(uint32_t tuning_word, uint32_t span) {
     gpio_clear(GPIOB_BASE, FPGA_HW4_MOSI_PIN);
 }
 
+static void fpga_hw4_config_byte(uint8_t value) {
+    (void)fpga_hw4_bitbang_transfer_byte(value);
+}
+
 static void fpga_hw4_begin(void) {
+#if HW4_PB3_STOCK_READ
+    fpga_hw4_read_timer_init();
+#endif
     RCC_APB2ENR |= (1u << 0) | (1u << 2) | (1u << 3) | (1u << 4);
     AFIO_MAPR = (AFIO_MAPR & ~(7u << 24)) | (2u << 24); // release PB3/PB4/PB5 from JTAG
 
@@ -230,8 +264,10 @@ void fpga_init_once(void) {
     (void)fpga_hw4_bitbang_transfer_byte(0);
     gpio_clear(GPIOA_BASE, FPGA_HW4_SELECT_PIN);
     (void)fpga_hw4_bitbang_transfer_byte(0x3Bu);
-    for (uint32_t i = 0; i < fpga_bitstream_len; ++i) {
-        (void)fpga_hw4_bitbang_transfer_byte(fpga_bitstream[i]);
+    if (!fpga_stream_image(fpga_packed, fpga_packed_size, fpga_image_size, fpga_hw4_config_byte)) {
+        gpio_set(GPIOA_BASE, FPGA_HW4_SELECT_PIN);
+        gpio_clear(GPIOC_BASE, FPGA_CONFIG_RESET);
+        return;
     }
     gpio_set(GPIOA_BASE, FPGA_HW4_SELECT_PIN);
 
@@ -299,7 +335,11 @@ void fpga_capture_ready_irq_handler(void) {
 uint8_t fpga_capture_read(uint8_t *dst, uint16_t len) {
     fpga_hw4_scope_read_state();
     for (uint16_t i = 0; i < len; ++i) {
+#if HW4_PB3_STOCK_READ
+        dst[i] = fpga_hw4_capture_read_byte_timed();
+#else
         dst[i] = fpga_hw4_parallel_read_byte();
+#endif
     }
     return 1u;
 }
@@ -317,6 +357,27 @@ uint8_t fpga_capture_read_slow_point(uint8_t sample[2]) {
 }
 
 #else
+
+// A USB generator command can write SPI3 while the roll timer is running.
+static volatile uint8_t fpga_spi_writing;
+static uint32_t roll_strobe_cycles;
+static uint8_t roll_capture_armed;
+#if LEGACY_RING_TRIGGER
+static uint16_t ring_config = 1u; // Unconditional acquisition at power-up.
+uint8_t fpga_ring_select(uint8_t ch, uint8_t level, uint8_t falling, uint8_t force) {
+    uint16_t config = force ? 1u : (uint16_t)((ch << 10) | (falling << 9) | (level << 1));
+    uint8_t changed = config != ring_config;
+    ring_config = config;
+    return changed;
+}
+static void roll_bus_wait(uint32_t us);
+uint8_t fpga_ring_hold_unfinished(void) {
+    if (fpga_capture_ready()) return 0;
+    gpio_set(GPIOC_BASE, 1u << 0);
+    gpio_set(GPIOC_BASE, 1u << 2);
+    return 1;
+}
+#endif
 
 void fpga_capture_ready_irq_handler(void) {
 }
@@ -365,6 +426,7 @@ static void spi3_write_framed(uint8_t value) {
 
 static void fpga_spi_begin(void) {
     RCC_APB1ENR |= 1u << 15; // SPI3
+    roll_strobe_cycles = (clock_ahb_hz(RCC_CFGR, RCC_CFGR2, RCC_MISC3) + 999999u) / 1000000u;
 
     AFIO_MAPR = (AFIO_MAPR & ~(7u << 24)) | (2u << 24); // release PB3/PB4/PB5 from JTAG
 
@@ -408,8 +470,10 @@ void fpga_init_once(void) {
     gpio_set(GPIOC_BASE, FPGA_CONFIG_RESET);
     delay_ms(1);
 
-    for (uint32_t i = 0; i < fpga_bitstream_len; ++i) {
-        spi3_write_raw(fpga_bitstream[i]);
+    if (!fpga_stream_image(fpga_packed, fpga_packed_size, fpga_image_size, spi3_write_raw)) {
+        gpio_set(GPIOA_BASE, 1u << 15);
+        gpio_clear(GPIOC_BASE, FPGA_CONFIG_RESET);
+        return;
     }
     for (uint16_t i = 0; i < 200u; ++i) {
         spi3_write_raw(0);
@@ -439,6 +503,10 @@ uint8_t fpga_ready(void) {
 void fpga_write_timing(uint32_t tuning_word, uint32_t span) {
     fpga_last_tuning_word = tuning_word;
     fpga_last_span = span;
+    fpga_spi_writing = 1;
+#if LEGACY_RING_TRIGGER
+    gpio_clear(GPIOC_BASE, 1u << 1);
+#endif
     fpga_write_strobe();
     gpio_set(GPIOC_BASE, 1u << 0);
     gpio_clear(GPIOC_BASE, 1u << 1);
@@ -453,6 +521,7 @@ void fpga_write_timing(uint32_t tuning_word, uint32_t span) {
     spi3_write_framed((uint8_t)span);
 
     gpio_clear(GPIOC_BASE, 1u << 0);
+    fpga_spi_writing = 0;
 }
 
 void fpga_write_scope_timing(uint32_t span) {
@@ -460,35 +529,104 @@ void fpga_write_scope_timing(uint32_t span) {
 }
 
 void fpga_write_signal_buffer(const uint8_t *data, uint16_t len) {
+    fpga_spi_writing = 1;
+#if LEGACY_RING_TRIGGER
+    gpio_clear(GPIOC_BASE, 1u << 1);
+#endif
     fpga_write_strobe();
     gpio_set(GPIOC_BASE, (1u << 0) | (1u << 1));
     for (uint16_t i = 0; i < len; ++i) {
         spi3_write_framed(data[i]);
     }
     gpio_clear(GPIOC_BASE, 1u << 0);
+    fpga_spi_writing = 0;
 }
 
 void fpga_capture_latch(void) {
+#if LEGACY_RING_TRIGGER
+    gpio_clear(GPIOC_BASE, 1u << 2);
+    gpio_set(GPIOC_BASE, 1u << 0);
+    roll_bus_wait(2);
+    for (uint16_t bit = 1u << 9; bit; bit >>= 1) {
+        if (ring_config & bit) gpio_set(GPIOC_BASE, 1u << 1);
+        else gpio_clear(GPIOC_BASE, 1u << 1);
+        roll_bus_wait(2);
+        gpio_set(GPIOC_BASE, 1u << 2);
+        roll_bus_wait(2);
+        if (bit == 1u) {
+            // The shift strobe sampled FORCE; the channel latch continues
+            // to sample PC1 until arm is released.
+            if (ring_config & (1u << 10)) gpio_set(GPIOC_BASE, 1u << 1);
+            else gpio_clear(GPIOC_BASE, 1u << 1);
+            delay_ms(FPGA_LATCH_SETTLE_MS);
+        }
+        gpio_clear(GPIOC_BASE, 1u << 2);
+        roll_bus_wait(2);
+    }
+    gpio_clear(GPIOC_BASE, (1u << 0) | (1u << 1));
+#else
     gpio_set(GPIOC_BASE, 1u << 0);
     gpio_set(GPIOC_BASE, 1u << 2);
     delay_ms(FPGA_LATCH_SETTLE_MS);
     gpio_clear(GPIOC_BASE, 1u << 2);
     gpio_clear(GPIOC_BASE, 1u << 0);
+#endif
+}
+
+static void roll_bus_wait(uint32_t us) {
+    uint32_t start = board_cycle_counter_read();
+    uint32_t cycles = us * roll_strobe_cycles;
+    while (board_cycle_counter_read() - start < cycles) {}
+}
+
+void fpga_legacy_roll_arm(void) {
+    // READY must go busy in the idle bus state, not just while PC2 is asserted.
+    // A fresh legacy roll buffer takes at least 80 us. Bound retries in the
+    // timer IRQ; never publish the previous buffer if no start was accepted.
+    roll_capture_armed = 0;
+    if (fpga_spi_writing) return;
+    // Allow the legacy board to settle before sampling, not after it. A
+    // 20 us pre-arm guard eliminated small CH2 spikes in the loopback test;
+    // advancing the RAM address or waiting after arm did not.
+    roll_bus_wait(25u);
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+#if LEGACY_RING_TRIGGER
+        gpio_set(GPIOC_BASE, 1u << 1); // Each timer arm shifts FORCE into Q0.
+#endif
+        gpio_set(GPIOC_BASE, 1u << 0);
+        roll_bus_wait(1u);
+        gpio_set(GPIOC_BASE, 1u << 2);
+        roll_bus_wait(1u); // Stock 2.0.2 pulses for one timer tick.
+        gpio_clear(GPIOC_BASE, 1u << 2);
+        roll_bus_wait(1u);
+        gpio_clear(GPIOC_BASE, 1u << 0);
+        roll_bus_wait(1u);
+        if (!fpga_capture_ready()) {
+            roll_capture_armed = 1;
+            return;
+        }
+    }
 }
 
 uint8_t fpga_capture_ready(void) {
     return gpio_read(GPIOC_BASE, 1u << 3) ? 1u : 0u;
 }
 
-uint8_t fpga_capture_read(uint8_t *dst, uint16_t len) {
+static uint8_t legacy_read_from(uint8_t *dst, uint16_t len, uint8_t ring) {
     gpio_clear(GPIOC_BASE, 1u << 0);
+    if (ring) gpio_set(GPIOC_BASE, 1u << 1);
+#if LEGACY_RING_TRIGGER
+    else gpio_clear(GPIOC_BASE, 1u << 1);
+#endif
     fpga_write_strobe();
     (void)SPI_DT(SPI3_BASE);
     gpio_set(GPIOC_BASE, 1u << 1);
 
-    for (uint16_t i = 0; i < len; ++i) {
+    // Advance past the last-written pair to the oldest when reading the ring.
+    for (int i = ring ? -2 : 0; i < (int)len; ++i) {
+        uint8_t discard;
         gpio_clear(GPIOA_BASE, 1u << 15);
-        if (!spi3_transfer_raw_timeout(0, &dst[i])) {
+        if (!spi3_transfer_raw_timeout(0, i < 0 ? &discard : &dst[i])) {
             gpio_set(GPIOA_BASE, 1u << 15);
             gpio_clear(GPIOC_BASE, 1u << 1);
             return 0;
@@ -499,15 +637,43 @@ uint8_t fpga_capture_read(uint8_t *dst, uint16_t len) {
     return 1;
 }
 
+uint8_t fpga_capture_read(uint8_t *dst, uint16_t len) {
+    return legacy_read_from(dst, len, LEGACY_RING_TRIGGER);
+}
+
+#if SCOPE_RATE_PROBE && LEGACY_RING_TRIGGER
+uint8_t fpga_ring_bench_read(uint8_t *dst, uint8_t ring) {
+    return fpga_capture_ready() && legacy_read_from(dst, FPGA_SCOPE_BUFFER_BYTES, ring);
+}
+#endif
+
 uint8_t fpga_capture_read_slow_point(uint8_t sample[2]) {
-    if (!sample) {
+    if (!sample || fpga_spi_writing) {
+        roll_capture_armed = 0;
         return 0;
     }
+    if (!roll_capture_armed || !fpga_capture_ready()) {
+        fpga_legacy_roll_arm();
+        return 0;
+    }
+    roll_capture_armed = 0;
 
+    // Keep the scope selected while resetting its byte address. Pulsing PC2
+    // with neither peripheral selected also disturbs the running DDS.
     gpio_clear(GPIOC_BASE, 1u << 0);
-    fpga_write_strobe();
-    (void)SPI_DT(SPI3_BASE);
     gpio_set(GPIOC_BASE, 1u << 1);
+    roll_bus_wait(1u);
+    (void)SPI_DT(SPI3_BASE);
+    gpio_set(GPIOC_BASE, 1u << 2);
+    roll_bus_wait(1u);
+    gpio_clear(GPIOA_BASE, 1u << 15);
+    uint8_t discard;
+    uint8_t synced = spi3_transfer_raw_timeout(0, &discard);
+    gpio_set(GPIOA_BASE, 1u << 15);
+    roll_bus_wait(1u);
+    gpio_clear(GPIOC_BASE, 1u << 2);
+    if (!synced) return 0;
+    roll_bus_wait(1u);
 
     for (uint8_t i = 0; i < 2u; ++i) {
         gpio_clear(GPIOA_BASE, 1u << 15);
@@ -519,7 +685,7 @@ uint8_t fpga_capture_read_slow_point(uint8_t sample[2]) {
         gpio_set(GPIOA_BASE, 1u << 15);
     }
 
-    fpga_capture_latch();
+    fpga_legacy_roll_arm();
     return 1;
 }
 
