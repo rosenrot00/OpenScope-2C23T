@@ -8464,7 +8464,10 @@ void ui_dmm_send_usb_telemetry(void) {
         uint8_t real = dmm_reading_is_real();
         usb_cdc_send_dmm("LIVE", real ? (dmm_live_wire_active() ? "LIVE" : "IDLE") : "", "", real);
     } else {
-        usb_cdc_send_dmm(dmm_mode_name(), dmm_value_text(), dmm_unit_text(), dmm_has_reading());
+        // A mode change leaves a placeholder reading behind; only a decoded
+        // frame is a measurement. Until one arrives report HOLD, as above.
+        uint8_t real = dmm_reading_is_real();
+        usb_cdc_send_dmm(dmm_mode_name(), real ? dmm_value_text() : "", real ? dmm_unit_text() : "", real);
     }
 }
 

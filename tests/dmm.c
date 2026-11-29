@@ -476,6 +476,45 @@ static void test_usb_telemetry_waits_for_real_frames(void) {
     assert(parse_frame(frame));
     ui_dmm_send_usb_telemetry();
     assert(!strcmp(last_usb_value, "32") && last_usb_valid);
+
+    // The same holds for every other mode. The placeholder left by a mode
+    // change (0.000 V, OPEN MOHM, ...) is not a measurement: no value, no
+    // unit and HOLD until a real frame is decoded, so a meter that never
+    // answers is never reported as OK.
+    static const uint8_t placeholder_modes[] = {
+        DMM_MODE_AUTO, DMM_MODE_DCV, DMM_MODE_ACV, DMM_MODE_RES, DMM_MODE_DIODE,
+        DMM_MODE_CAP, DMM_MODE_AC_HI_CURR, DMM_MODE_DC_HI_CURR,
+        DMM_MODE_AC_LO_CURR, DMM_MODE_DC_LO_CURR,
+    };
+    for (unsigned i = 0; i < sizeof(placeholder_modes); ++i) {
+        setup(placeholder_modes[i]);
+        dmm_apply_missing_uart_fallback();
+        assert(dmm_has_reading() && !dmm_reading_is_real());
+        last_usb_valid = 1;
+        ui_dmm_send_usb_telemetry();
+        assert(!strcmp(last_usb_mode, dmm_mode_name()));
+        assert(!last_usb_value[0] && !last_usb_unit[0] && !last_usb_valid);
+    }
+    setup(DMM_MODE_RES);
+    dmm_apply_missing_uart_fallback();
+    assert(!strcmp(dmm_value_text(), "OPEN") && !strcmp(dmm_unit_text(), "MOHM"));
+    ui_dmm_send_usb_telemetry();
+    assert(!last_usb_value[0] && !last_usb_valid);
+    make_frame("00L0", 0, 0, 0x24, 0, frame);
+    assert(parse_frame(frame));
+    ui_dmm_send_usb_telemetry();
+    assert(!strcmp(last_usb_mode, "RES") && !strcmp(last_usb_value, "OPEN") &&
+           !strcmp(last_usb_unit, "MOHM") && last_usb_valid);
+
+    setup(DMM_MODE_DCV);
+    dmm_apply_missing_uart_fallback();
+    ui_dmm_send_usb_telemetry();
+    assert(!last_usb_value[0] && !last_usb_valid);
+    make_frame("1234", 8, 0, 0, 2, frame);
+    assert(parse_frame(frame));
+    ui_dmm_send_usb_telemetry();
+    assert(!strcmp(last_usb_mode, "DCV") && !strcmp(last_usb_value, "123.4") &&
+           !strcmp(last_usb_unit, "V") && last_usb_valid);
 }
 
 // The scope ranges have the multimeter's problem and the same cure: one
