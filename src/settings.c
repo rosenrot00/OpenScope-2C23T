@@ -45,12 +45,15 @@ enum {
     SETTINGS_STATE_SIGGEN_SWEEP_START_HI = 0xDEu,
     SETTINGS_STATE_SIGGEN_SWEEP_STOP_LO = 0xDFu,
     SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI = 0xE0u,
+    SETTINGS_STATE_BIAS_SOURCE = 0xE2u, // E1 is the legacy DMM record.
+    SETTINGS_GAIN_FIRST = 0xE3u,
+    SETTINGS_GAIN_WORDS = HW_TARGET_HW40 ? 8u : 0u,
     SETTINGS_SCOPE_BIAS_DEFAULT = 1861u,
     SETTINGS_SCOPE_BIAS_RATE_DEFAULT = 505u,
     SETTINGS_SCOPE_CAL_WORDS = SETTINGS_SCOPE_CHANNEL_COUNT * SETTINGS_SCOPE_RANGE_COUNT * 2,
     SETTINGS_STATE_WORDS = SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI -
                            SETTINGS_STATE_SCOPE_CORE + 1u,
-    SETTINGS_WRITE_BYTES = 4u * (1u + SETTINGS_SCOPE_CAL_WORDS + SETTINGS_STATE_WORDS),
+    SETTINGS_WRITE_BYTES = 4u * (2u + SETTINGS_SCOPE_CAL_WORDS + SETTINGS_STATE_WORDS + SETTINGS_GAIN_WORDS),
     FLASH_BANK2_BASE = 0x08080000u,
     FLASH_STS_BSY = 1u << 0,
     FLASH_STS_PGERR = 1u << 2,
@@ -69,8 +72,13 @@ static uint8_t settings_dirty;
 
 static void flash_program_word(uint32_t addr, uint32_t value);
 
-static void settings_scope_cal_defaults(settings_state_t *settings) {
+static void settings_scope_cal_defaults(settings_state_t *settings, uint8_t source) {
     for (uint8_t ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
+        settings->scope_bias_source[ch] = source;
+#if HW_TARGET_HW40
+        settings->scope_scale_source[ch] = source;
+        settings->scope_gain_bits[ch][0] = settings->scope_gain_bits[ch][1] = 0;
+#endif
         for (uint8_t range = 0; range < SETTINGS_SCOPE_RANGE_COUNT; ++range) {
             settings->scope_bias[ch][range] = SETTINGS_SCOPE_BIAS_DEFAULT;
             settings->scope_bias_rate[ch][range] = SETTINGS_SCOPE_BIAS_RATE_DEFAULT;
@@ -78,7 +86,7 @@ static void settings_scope_cal_defaults(settings_state_t *settings) {
     }
 }
 
-static void settings_defaults(settings_state_t *settings) {
+static void settings_defaults(settings_state_t *settings, uint8_t bias_source) {
     settings->dmm_mode = 0;
     settings->beep_level = 3;
     settings->brightness_level = 4;
@@ -130,7 +138,7 @@ static void settings_defaults(settings_state_t *settings) {
         settings->scope_ch_pos[ch] = 0;
         settings->scope_measure_mask[ch] = 1;
     }
-    settings_scope_cal_defaults(settings);
+    settings_scope_cal_defaults(settings, bias_source);
 }
 
 static void settings_copy(settings_state_t *dst, const settings_state_t *src) {
@@ -184,6 +192,11 @@ static void settings_copy(settings_state_t *dst, const settings_state_t *src) {
         dst->scope_coupling_dc[ch] = src->scope_coupling_dc[ch];
         dst->scope_ch_pos[ch] = src->scope_ch_pos[ch];
         dst->scope_measure_mask[ch] = src->scope_measure_mask[ch];
+        dst->scope_bias_source[ch] = src->scope_bias_source[ch];
+#if HW_TARGET_HW40
+        dst->scope_scale_source[ch] = src->scope_scale_source[ch];
+        for (unsigned b = 0; b < 2; ++b) dst->scope_gain_bits[ch][b] = src->scope_gain_bits[ch][b];
+#endif
         for (uint8_t range = 0; range < SETTINGS_SCOPE_RANGE_COUNT; ++range) {
             dst->scope_bias[ch][range] = src->scope_bias[ch][range];
             dst->scope_bias_rate[ch][range] = src->scope_bias_rate[ch][range];
@@ -238,6 +251,12 @@ static uint8_t settings_equal(const settings_state_t *a, const settings_state_t 
         return 0;
     }
     for (uint8_t ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
+        if (a->scope_bias_source[ch] != b->scope_bias_source[ch]) return 0;
+#if HW_TARGET_HW40
+        if (a->scope_scale_source[ch] != b->scope_scale_source[ch] ||
+            a->scope_gain_bits[ch][0] != b->scope_gain_bits[ch][0] ||
+            a->scope_gain_bits[ch][1] != b->scope_gain_bits[ch][1]) return 0;
+#endif
         if (a->scope_ch_enabled[ch] != b->scope_ch_enabled[ch] ||
             a->scope_probe_x10[ch] != b->scope_probe_x10[ch] ||
             a->scope_vdiv[ch] != b->scope_vdiv[ch] ||
@@ -513,7 +532,7 @@ static uint8_t settings_record_valid(uint32_t record, settings_state_t *settings
         return 0;
     }
 
-    settings_defaults(settings);
+    settings_defaults(settings, SETTINGS_BIAS_UNKNOWN);
     settings->dmm_mode = (uint8_t)(payload & 0x0Fu);
     settings->beep_level = (uint8_t)((payload >> 4) & 0x07u);
     settings->brightness_level = (uint8_t)((payload >> 7) & 0x07u);
@@ -611,6 +630,13 @@ static uint8_t settings_state_record_valid(uint32_t record, settings_state_t *se
         settings->siggen_sweep_stop_hz = (settings->siggen_sweep_stop_hz & 0xFFFF0000u) | payload;
     } else if (type == SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI) {
         settings->siggen_sweep_stop_hz = (settings->siggen_sweep_stop_hz & 0x0000FFFFu) | ((uint32_t)payload << 16);
+    } else if (type == SETTINGS_STATE_BIAS_SOURCE && payload < (HW_TARGET_HW40 ? 256u : 16u)) {
+        settings->scope_bias_source[0] = payload & 3u;
+        settings->scope_bias_source[1] = (payload >> 2) & 3u;
+#if HW_TARGET_HW40
+        settings->scope_scale_source[0] = (payload >> 4) & 3u;
+        settings->scope_scale_source[1] = payload >> 6;
+#endif
     } else {
         return 0;
     }
@@ -736,6 +762,19 @@ static void settings_write_state_records(uint32_t *addr, const settings_state_t 
     flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI,
                                                     (uint16_t)(settings->siggen_sweep_stop_hz >> 16)));
     *addr += 4u;
+    payload = settings->scope_bias_source[0] | (settings->scope_bias_source[1] << 2);
+#if HW_TARGET_HW40
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t bits = settings->scope_gain_bits[i / 2][i % 2];
+        uint8_t type = SETTINGS_GAIN_FIRST + 2u * i;
+        flash_program_word(*addr, settings_state_record(type, (uint16_t)bits));
+        flash_program_word(*addr + 4u, settings_state_record(type + 1u, bits >> 16));
+        *addr += 8u;
+    }
+    payload |= (settings->scope_scale_source[0] << 4) | (settings->scope_scale_source[1] << 6);
+#endif
+    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_BIAS_SOURCE, payload));
+    *addr += 4u;
 }
 
 static uint8_t settings_legacy_record_valid(uint32_t record, uint8_t *mode) {
@@ -752,50 +791,107 @@ static uint8_t settings_legacy_record_valid(uint32_t record, uint8_t *mode) {
     return 1;
 }
 
-uint8_t settings_load(settings_state_t *settings) {
-    uint8_t found = 0;
-    settings_state_t latest;
+#if HW_TARGET_HW40
+static uint8_t valid_hw4_gain(uint32_t bits) {
+    // Finite divisor >= 1; this also bounds the largest voltage in the integer UI.
+    return bits >= 0x3F800000u && bits < 0x7F800000u;
+}
 
-    settings_defaults(&latest);
-    // No signature: the page is either erased or owned by another firmware.
-    // Keep the defaults rather than reading someone else's bytes as records.
+static uint8_t read_gain_pair(settings_state_t *s, uint32_t addr, uint32_t lo) {
+    unsigned tag = lo >> 24;
+    if (tag < SETTINGS_GAIN_FIRST || tag >= SETTINGS_GAIN_FIRST + SETTINGS_GAIN_WORDS ||
+        ((tag - SETTINGS_GAIN_FIRST) & 1u) || addr + 4u >= SETTINGS_FLASH_BASE + SETTINGS_FLASH_SIZE) return 0;
+    uint32_t hi = REG32(addr + 4u);
+    uint16_t l = (uint16_t)(lo >> 8), h = (uint16_t)(hi >> 8);
+    if (lo != settings_state_record(tag, l) || hi != settings_state_record(tag + 1u, h)) return 0;
+    uint32_t bits = ((uint32_t)h << 16) | l;
+    if (bits && !valid_hw4_gain(bits)) return 0;
+    unsigned i = (tag - SETTINGS_GAIN_FIRST) / 2u;
+    s->scope_gain_bits[i / 2][i % 2] = bits;
+    return 1;
+}
+#endif
+
+static uint8_t settings_read_page(settings_state_t *latest) {
+    uint8_t found = 0;
     if (REG32(SETTINGS_FLASH_BASE) != SETTINGS_PAGE_MAGIC) {
-        settings_clamp(&latest);
-        settings_copy(&settings_cached, &latest);
-        settings_copy(&settings_pending, &latest);
-        settings_loaded = 1;
-        settings_dirty = 0;
-        if (settings) {
-            settings_copy(settings, &latest);
-        }
         return 0;
     }
     for (uint32_t addr = SETTINGS_PAGE_FIRST; addr < SETTINGS_FLASH_BASE + SETTINGS_FLASH_SIZE; addr += 4u) {
         uint32_t record = REG32(addr);
-        settings_state_t value;
         uint8_t legacy_mode;
 
         if (record == 0xFFFFFFFFu) {
             break;
         }
-        if (settings_record_valid(record, &value)) {
-            settings_copy(&latest, &value);
+        if (settings_record_valid(record, latest)) {
             found = 1;
-        } else if (settings_scope_cal_record_valid(record, &latest)) {
+        } else if (settings_scope_cal_record_valid(record, latest)) {
             found = 1;
-        } else if (settings_state_record_valid(record, &latest)) {
+        } else if (settings_state_record_valid(record, latest)) {
             found = 1;
+#if HW_TARGET_HW40
+        } else if (read_gain_pair(latest, addr, record)) {
+            addr += 4u;
+            found = 1;
+#endif
         } else if (settings_legacy_record_valid(record, &legacy_mode)) {
-            latest.dmm_mode = legacy_mode;
+            latest->dmm_mode = legacy_mode;
             found = 1;
         }
     }
 
+    return found;
+}
+
+static uint8_t settings_import_stock_cal(settings_state_t *settings) {
+    enum { BASE = 0x080FF000u, FIRST = 42u, LAST = HW_TARGET_HW40 ? 87u : 65u };
+    if (REG32(BASE) != 0x12345678u ||
+        REG32(BASE + 4u * LAST) != (HW_TARGET_HW40 ? 0x12345678u : 0x12345679u)) return 0;
+    // Caller discards the entire seed on failure. Never write to the stock page.
+    uint32_t addr = BASE + 4u * FIRST;
+    for (unsigned ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
+        for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r, addr += 4u) {
+            uint32_t value = REG32(addr);
+            if (value > 4095u) return 0;
+            settings->scope_bias[ch][r] = (uint16_t)value;
+        }
+        settings->scope_bias_source[ch] = SETTINGS_BIAS_STOCK;
+    }
+#if HW_TARGET_HW40
+    // Stock 2.1.0: words 60..77 are DAC slopes; words 83..86 are channel/band gains.
+    for (unsigned ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
+        for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r, addr += 4u) {
+            uint32_t rate = REG32(addr);
+            if (!rate || rate > 4095u) return 0;
+            settings->scope_bias_rate[ch][r] = (uint16_t)rate;
+        }
+        for (unsigned b = 0; b < 2; ++b) {
+            uint32_t bits = REG32(BASE + 4u * (83u + ch * 2u + b));
+            if (!valid_hw4_gain(bits)) return 0;
+            settings->scope_gain_bits[ch][b] = bits;
+        }
+        settings->scope_scale_source[ch] = SETTINGS_BIAS_STOCK;
+    }
+#endif
+    return 1;
+}
+
+uint8_t settings_load(settings_state_t *settings) {
+    settings_state_t latest;
+    settings_defaults(&latest, SETTINGS_BIAS_UNKNOWN);
+    uint8_t found = settings_read_page(&latest);
     settings_clamp(&latest);
+    if (!found) settings_scope_cal_defaults(&latest, SETTINGS_BIAS_DEFAULT);
     settings_copy(&settings_cached, &latest);
+    settings_dirty = 0;
+    // Keep the unsaved seed distinct from the cache until the normal flush.
+    if (!found) {
+        settings_dirty = settings_import_stock_cal(&latest);
+        if (!settings_dirty) settings_scope_cal_defaults(&latest, SETTINGS_BIAS_DEFAULT);
+    }
     settings_copy(&settings_pending, &latest);
     settings_loaded = 1;
-    settings_dirty = 0;
     if (settings) {
         settings_copy(settings, &latest);
     }
@@ -972,7 +1068,7 @@ void settings_factory_reset(void) {
     // reset is immediately followed by a reboot, so there is no later flush
     // to rely on, and the cached copy has to match what is in flash in case
     // anything reads it in between.
-    settings_defaults(&defaults);
+    settings_defaults(&defaults, SETTINGS_BIAS_DEFAULT);
     settings_clamp(&defaults);
     settings_write(&defaults);
     settings_copy(&settings_pending, &defaults);

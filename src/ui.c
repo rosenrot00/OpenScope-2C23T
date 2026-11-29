@@ -42,7 +42,7 @@
 // The build sets this (see VERSION in the Makefile); the literal is the
 // fallback for host builds, and tests/dmm.c checks the two agree.
 #ifndef FIRMWARE_VERSION_TEXT
-#define FIRMWARE_VERSION_TEXT "v2026.11.11"
+#define FIRMWARE_VERSION_TEXT "v2026.11.12"
 #endif
 #ifndef SCOPE_UI_SAFE_STUB
 #define SCOPE_UI_SAFE_STUB 1
@@ -479,6 +479,11 @@ static void ui_settings_copy(settings_state_t *dst, const settings_state_t *src)
         dst->scope_coupling_dc[ch] = src->scope_coupling_dc[ch];
         dst->scope_ch_pos[ch] = src->scope_ch_pos[ch];
         dst->scope_measure_mask[ch] = src->scope_measure_mask[ch];
+        dst->scope_bias_source[ch] = src->scope_bias_source[ch];
+#if HW_TARGET_HW40
+        dst->scope_scale_source[ch] = src->scope_scale_source[ch];
+        for (unsigned b = 0; b < 2; ++b) dst->scope_gain_bits[ch][b] = src->scope_gain_bits[ch][b];
+#endif
         for (uint8_t range = 0; range < SETTINGS_SCOPE_RANGE_COUNT; ++range) {
             dst->scope_bias[ch][range] = src->scope_bias[ch][range];
             dst->scope_bias_rate[ch][range] = src->scope_bias_rate[ch][range];
@@ -4336,12 +4341,47 @@ static uint8_t scope_measure_current_slot(void) {
     return scope_measure_hist_pos == 0u ? (uint8_t)(SCOPE_MEASURE_WINDOW - 1u) : (uint8_t)(scope_measure_hist_pos - 1u);
 }
 
-static int32_t scope_sample_mean_mv(uint8_t idx, uint32_t sum, uint16_t count) {
-    if (!count) return 0;
-    int32_t numerator = ((int32_t)sum - (int32_t)count * 128) * SCOPE_ADC_MV_NUMERATOR;
+#if HW_TARGET_HW40
+static float scope_cal_mv_per_code[2][SCOPE_VDIV_COUNT];
+
+static void scope_load_gain_scale(void) {
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        for (unsigned r = 0; r < SCOPE_VDIV_COUNT; ++r) {
+            union { uint32_t bits; float value; } gain = { .bits = ui_settings.scope_gain_bits[ch][r >= 4] };
+            // Stock 2.1.0 sample conversion, excluding the probe multiplier.
+            scope_cal_mv_per_code[ch][r] = gain.bits ?
+                (1000000.0f / (255.0f * scope_vdiv_range_code[r])) / gain.value : 0.0f;
+        }
+    }
+}
+
+static float scope_cal_probe_mv_per_code(uint8_t ch) {
+    return scope_cal_mv_per_code[ch][scope_channel_range_index(ch)] * (scope_probe_x10[ch] ? 10 : 1);
+}
+
+static int32_t scope_round_mv(float v) {
+    return (int32_t)(v + (v < 0.0f ? -0.5f : 0.5f));
+}
+#endif
+
+static int32_t scope_counts_mv(uint8_t idx, int32_t delta_sum, uint16_t count) {
+    if (idx >= 2u) idx = 0;
+#if HW_TARGET_HW40
+    float scale = scope_cal_probe_mv_per_code(idx);
+    if (scale) {
+        float codes = (float)delta_sum;
+        if (count != 1u) codes /= count;
+        return scope_round_mv(codes * scale);
+    }
+#endif
+    int32_t numerator = delta_sum * SCOPE_ADC_MV_NUMERATOR;
     int32_t divisor = (int32_t)count * scope_range_code_for_channel(idx);
     int32_t mv = (numerator + (numerator >= 0 ? divisor / 2 : -divisor / 2)) / divisor;
     return scope_probe_x10[idx] ? mv * 10 : mv;
+}
+
+static int32_t scope_sample_mean_mv(uint8_t idx, uint32_t sum, uint16_t count) {
+    return count ? scope_counts_mv(idx, (int32_t)sum - (int32_t)count * 128, count) : 0;
 }
 
 static void scope_measure_history_store(uint8_t min0,
@@ -5374,32 +5414,11 @@ static void draw_scope_cursor_readout(uint16_t gx, uint16_t gy, uint16_t gw, uin
 static void draw_scope_calibration_overlay(void);
 
 static int32_t scope_raw_delta_mv(uint8_t idx, uint8_t raw) {
-    int32_t delta = (int32_t)raw - 128;
-    int32_t numerator;
-    int32_t mv;
-    uint16_t range;
-
-    if (idx >= 2u) {
-        idx = 0;
-    }
-    range = scope_range_code_for_channel(idx);
-    numerator = delta * SCOPE_ADC_MV_NUMERATOR;
-    mv = numerator >= 0 ?
-        (numerator + (int32_t)range / 2) / (int32_t)range :
-        (numerator - (int32_t)range / 2) / (int32_t)range;
-    return scope_probe_x10[idx] ? mv * 10 : mv;
+    return scope_counts_mv(idx, (int32_t)raw - 128, 1);
 }
 
 static uint32_t scope_raw_span_mv(uint8_t idx, uint8_t raw_span) {
-    uint32_t mv;
-    uint16_t range;
-
-    if (idx >= 2u) {
-        idx = 0;
-    }
-    range = scope_range_code_for_channel(idx);
-    mv = ((uint32_t)raw_span * SCOPE_ADC_MV_NUMERATOR + range / 2u) / range;
-    return scope_probe_x10[idx] ? mv * 10u : mv;
+    return (uint32_t)scope_counts_mv(idx, raw_span, 1);
 }
 
 static float scope_estimate_freq_hz_window(uint8_t idx, uint16_t start, uint16_t end, uint8_t min_raw, uint8_t max_raw) {
@@ -5520,15 +5539,7 @@ static uint16_t scope_filtered_rms_raw(uint8_t idx) {
 }
 
 static uint32_t scope_rms_raw_mv(uint8_t idx, uint16_t rms_raw) {
-    uint32_t mv;
-    uint16_t range;
-
-    if (idx >= 2u) {
-        idx = 0;
-    }
-    range = scope_range_code_for_channel(idx);
-    mv = ((uint32_t)rms_raw * SCOPE_ADC_MV_NUMERATOR + range / 2u) / range;
-    return scope_probe_x10[idx] ? mv * 10u : mv;
+    return (uint32_t)scope_counts_mv(idx, rms_raw, 1);
 }
 
 static void scope_sort_freq(float values[SCOPE_MEASURE_WINDOW]) {
@@ -8125,6 +8136,9 @@ void ui_init(void) {
     battery_update();
     (void)settings_load(&saved);
     ui_settings_copy(&ui_settings, &saved);
+#if HW_TARGET_HW40
+    scope_load_gain_scale();
+#endif
 
     start_in_menu = ui_settings.startup_screen == SETTINGS_START_MENU ? 1u : 0u;
 
@@ -9208,8 +9222,18 @@ static void scope_adjust_trigger_level(int8_t dir) {
     uint8_t ch = scope_trigger_source_index();
     int32_t current = ui.scope_trigger_level;
     int32_t target_mv = (scope_trigger_tenths(ch) + dir) * 100;
-    int32_t next = 128 + scope_signed_round_div(target_mv * scope_range_code_for_channel(ch),
-                              SCOPE_ADC_MV_NUMERATOR * (scope_probe_x10[ch] ? 10 : 1));
+    int32_t next;
+#if HW_TARGET_HW40
+    float scale = scope_cal_probe_mv_per_code(ch);
+    if (scale) {
+        float codes = (float)target_mv / scale;
+        next = 128 + scope_round_mv(codes < -128 ? -128 : codes > 127 ? 127 : codes);
+    } else
+#endif
+    {
+        next = 128 + scope_signed_round_div(target_mv * scope_range_code_for_channel(ch),
+                                  SCOPE_ADC_MV_NUMERATOR * (scope_probe_x10[ch] ? 10 : 1));
+    }
     // At a coarse range a single ADC code can already exceed one tenth of a volt.
     if ((dir > 0 && next <= current) || (dir < 0 && next >= current)) next = current + dir;
     if (next < SCOPE_TRIGGER_RAW_MIN) next = SCOPE_TRIGGER_RAW_MIN;
@@ -9332,10 +9356,12 @@ static void scope_auto_zero_begin(uint8_t mask) {
 
 static void scope_cal_finish(uint8_t ok) {
     if (ok) {
-        for (unsigned ch = 0; ch < 2; ++ch)
-            if (scope_auto_zero_mask & (1u << ch))
-                for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r)
-                    ui_settings.scope_bias[ch][r] = scope_cal.bias[ch][r];
+        for (unsigned ch = 0; ch < 2; ++ch) {
+            if (!(scope_auto_zero_mask & (1u << ch))) continue;
+            for (unsigned r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r)
+                ui_settings.scope_bias[ch][r] = scope_cal.bias[ch][r];
+            ui_settings.scope_bias_source[ch] = SETTINGS_BIAS_CALIBRATED;
+        }
         settings_note(&ui_settings);
         settings_flush();
     }

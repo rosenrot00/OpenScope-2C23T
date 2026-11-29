@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "app_config.h"
 #include "scope_timebase.h"
 
 enum {
@@ -34,6 +35,13 @@ enum {
     SETTINGS_SIGGEN_FM_SOURCE_COUNT = 3, // 0 = SINE, 1 = TRIANGLE, 2 = SQUARE
     SETTINGS_BODE_MIN_STEPS = 10,
     SETTINGS_BODE_MAX_STEPS = 80,
+};
+
+enum {
+    SETTINGS_BIAS_UNKNOWN,  // Existing OpenScope settings without provenance.
+    SETTINGS_BIAS_DEFAULT,
+    SETTINGS_BIAS_STOCK,
+    SETTINGS_BIAS_CALIBRATED,
 };
 
 typedef struct {
@@ -71,6 +79,11 @@ typedef struct {
     uint32_t siggen_freq_hz;
     uint16_t scope_bias[SETTINGS_SCOPE_CHANNEL_COUNT][SETTINGS_SCOPE_RANGE_COUNT];
     uint16_t scope_bias_rate[SETTINGS_SCOPE_CHANNEL_COUNT][SETTINGS_SCOPE_RANGE_COUNT];
+    uint8_t scope_bias_source[SETTINGS_SCOPE_CHANNEL_COUNT];
+#if HW_TARGET_HW40
+    uint8_t scope_scale_source[SETTINGS_SCOPE_CHANNEL_COUNT];
+    uint32_t scope_gain_bits[SETTINGS_SCOPE_CHANNEL_COUNT][2]; // stock binary32; zero = previous fixed scaling
+#endif
     uint8_t scope_math_mode;     // 0 = OFF, 1 = MATH (A±B)
     uint8_t scope_math_op;       // 0 = CH1 + CH2, 1 = CH1 - CH2, 2 = CH2 - CH1
     uint8_t scope_fft_src;       // 0 = OFF, 1 = CH1, 2 = CH2, 3 = XY mode, 4 = Bode

@@ -1,8 +1,10 @@
 PROJECT := f2c23t_hello
-VERSION ?= v2026.11.11
+VERSION ?= v2026.11.12
 BUILD_ROOT ?= build
 BUILD ?= $(BUILD_ROOT)
 DIST ?= dist
+# Before enlarging either slot, check the per-device calibration backup notes
+# in docs/memory-map.md. Both targets reserve the final 4 KiB.
 APP_BASE ?= 0x08008000
 APP_FLASH_SIZE ?= 0x00038000
 FW_STAGE_BASE ?= 0x08040000
@@ -102,7 +104,7 @@ HOST_TEST_BINS := $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloa
                   $(BUILD_ROOT)/tests/dmm-old $(BUILD_ROOT)/tests/dmm-hw4 \
                   $(BUILD_ROOT)/tests/scope_window-old $(BUILD_ROOT)/tests/scope_window-hw4 \
                   $(BUILD_ROOT)/tests/scope_measurements-old $(BUILD_ROOT)/tests/scope_measurements-hw4 \
-                  $(BUILD_ROOT)/tests/fft $(BUILD_ROOT)/tests/settings \
+                  $(BUILD_ROOT)/tests/fft $(BUILD_ROOT)/tests/settings $(BUILD_ROOT)/tests/settings-hw4 \
                   $(BUILD_ROOT)/tests/generator-old $(BUILD_ROOT)/tests/generator-hw4 \
                   $(BUILD_ROOT)/tests/fpga_timing-old $(BUILD_ROOT)/tests/fpga_timing-hw4 \
                   $(BUILD_ROOT)/tests/fpga_timing-hw4-stockread \
@@ -132,6 +134,7 @@ $(BUILD_ROOT)/tests/fpga-unpack: tests/fpga_unpack.c src/fpga_bitstream.h
 	$(CLANG) $(HOST_TEST_FLAGS) $< -o $@
 
 test: $(HOST_TEST_BINS) $(BUILD_ROOT)/tests/ring-trigger $(BUILD_ROOT)/tests/fpga-unpack
+	python3 tests/flash_layout.py
 	python3 tests/fpga_pack.py $(BUILD_ROOT)/tests/fpga-unpack
 	python3 tests/ring_fabric.py
 	$(BUILD_ROOT)/tests/ring-trigger
@@ -147,6 +150,7 @@ test: $(HOST_TEST_BINS) $(BUILD_ROOT)/tests/ring-trigger $(BUILD_ROOT)/tests/fpg
 	$(BUILD_ROOT)/tests/scope_measurements-hw4
 	$(BUILD_ROOT)/tests/fft
 	$(BUILD_ROOT)/tests/settings
+	$(BUILD_ROOT)/tests/settings-hw4
 	$(BUILD_ROOT)/tests/generator-old
 	$(BUILD_ROOT)/tests/generator-hw4
 	$(BUILD_ROOT)/tests/fpga_timing-old
@@ -206,9 +210,9 @@ $(BUILD_ROOT)/tests/fft: tests/fft.c src/fft.c src/fft.h
 	@mkdir -p $(dir $@)
 	$(CLANG) $(HOST_TEST_FLAGS) $< $(HOST_TEST_LINK) -o $@
 
-$(BUILD_ROOT)/tests/settings: tests/settings.c src/settings.c src/settings.h src/hw.h
+$(BUILD_ROOT)/tests/settings $(BUILD_ROOT)/tests/settings-hw4: tests/settings.c src/settings.c src/settings.h src/hw.h
 	@mkdir -p $(dir $@)
-	$(CLANG) $(HOST_TEST_FLAGS) $< $(HOST_TEST_LINK) -o $@
+	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=$(if $(filter %-hw4,$@),1,0) $< $(HOST_TEST_LINK) -o $@
 
 $(BUILD_ROOT)/tests/ui_render-old $(BUILD_ROOT)/tests/ui_render-hw4: tests/ui_render.c tools/host_display.h src/ui.c src/dmm.c src/display.c src/font.c src/gfx.c src/ui_fonts.c src/fft.c
 	@mkdir -p $(dir $@)
@@ -255,7 +259,7 @@ $(LLD_DIR)/ld.lld:
 	@mkdir -p $(LLD_DIR)
 	@ln -sf "$(RUST_LLD)" $(LLD_DIR)/ld.lld
 
-$(BUILD)/linker.ld: linker.ld
+$(BUILD)/linker.ld: linker.ld $(BUILD)/compile.flags
 	@mkdir -p $(BUILD)
 	sed \
 		-e 's/ORIGIN = 0x08008000/ORIGIN = $(APP_BASE)/' \
@@ -269,6 +273,7 @@ $(BUILD)/%.o: src/%.c
 # Recompile on a version or profile change even when reusing a build directory.
 .PHONY: FORCE
 $(BUILD)/compile.flags: FORCE
+	@python3 tools/check_layout.py --layout-only $(APP_BASE) $(APP_FLASH_SIZE) $(FW_STAGE_BASE)
 	@mkdir -p $(@D)
 	@printf '%s\n' "$(CLANG)" $(CFLAGS) > $@.tmp
 	@cmp -s $@.tmp $@ && rm $@.tmp || mv $@.tmp $@

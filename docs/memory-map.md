@@ -9,13 +9,35 @@ page.
 | Bootloader | `0x08000000`–`0x08008000` | `0x08000000`–`0x08007000` |
 | Application slot | `0x08008000`–`0x08040000` (224 KiB) | `0x08007000`–`0x08080000` (484 KiB) |
 | Update staging | `0x08040000`–`0x08078000` | `0x08080000`–`0x080F9000` |
-| Spare | `0x08078000`–`0x080FF800` | `0x080F9000`–`0x080FF800` |
+| Spare | `0x08078000`–`0x080FF000` | `0x080F9000`–`0x080FF000` |
+| Stock config page (read only) | `0x080FF000`–`0x080FF800` | `0x080FF000`–`0x080FF800` |
 | Settings page | `0x080FF800`–`0x08100000` | `0x080FF800`–`0x08100000` |
 
 `APP_BASE`, `APP_FLASH_SIZE` and `FW_STAGE_BASE` in the Makefile set this per
 target; the build passes them to the code as `APP_BASE_ADDR`,
 `APP_FLASH_SIZE_BYTES` and `FW_STAGE_BASE_ADDR`. The staging area is always the
 same size as the application slot, because it has to hold a complete image.
+
+On legacy hardware, when there are no valid OpenScope settings, the loader
+checks stock 2.0.2 config words 0 and 65 for `0x12345678` and `0x12345679`.
+It imports only the nine 12-bit DAC zero codes per channel (words 42–50 and
+51–59). Both tables must fit the DAC range; otherwise both channels keep the
+defaults. The next normal settings save persists the import without touching
+stock flash. Each channel records its origin: default, stock, OpenScope
+baseline, or unknown for older saved settings. A successful baseline replaces
+only the selected channels. Legacy stock has no slope or gain tables to import.
+
+HW4 follows the same first-install rule with the stock 2.1.0 layout. Words 0
+and 87 must both be `0x12345678`. Words 42–59 are the DAC zero codes, 60–77
+the slopes used as `zero + position * slope / 100`, and 83–86 the four
+binary32 voltage gains in CH1 low/high, CH2 low/high order. The low group is
+20–200 mV/div and the high group is 500 mV/div–10 V/div (before probe scaling).
+Stock converts ADC codes to mV using `(raw - 128) * 1000000 / (255 * gain * range_code)`.
+These layouts and the group boundary are visible in the 2.1.0 binary at file
+offsets `0x4A08` (defaults), `0x12D8` (DAC) and `0x18B4` (sample conversion).
+An invalid table leaves the existing defaults in use. Previously saved OpenScope
+settings are never backfilled. A new OpenScope baseline changes only the zero
+codes and their origin; slope and gain provenance is tracked separately per channel.
 
 ## The flash is two banks
 
@@ -45,9 +67,24 @@ reports success.
 
 ## Build-time checks
 
-`tools/check_layout.py` runs as part of the `.bin` rule. It refuses an image
+**Before enlarging the application or update staging slot:** the last 4 KiB
+(`0x080FF000` through `0x080FFFFF`, inclusive) belong to the individual
+instrument. The first 2 KiB contain stock calibration; the second 2 KiB contain
+OpenScope settings, including any newer baseline. The bootloader export
+contains neither. Before reclaiming these pages, provide a migration that
+reads both pages while the old layout is still intact, keeps an off-device
+backup for each instrument, and verifies that the values can be restored.
+Do not rely on the new application to take the first backup: staging its
+update can already erase the originals.
+
+`tools/check_layout.py` checks the configured slots before compilation, even
+in a reused build directory. At one erase page (2 KiB) of clearance or less
+it prints a backup warning; any overlap stops the build, even for a tiny image.
+Ending exactly at `0x080FF000` is safe: slot ends are exclusive.
+
+The check runs again as part of the `.bin` rule. It refuses an image
 larger than its slot, an application slot that runs into the staging area,
-either region covering the settings page or leaving the 1 MiB of flash, and a
+either region entering the stock/OpenScope settings pages or leaving the 1 MiB of flash, and a
 staging area that straddles the bank boundary. It also reports how full the slot
 is and warns from 90% on:
 

@@ -910,6 +910,38 @@ static void test_auto_timeout_and_cancel(void) {
     auto_assert_applied();
 }
 
+#if HW_TARGET_HW40
+static void test_stock_voltage_scale(void) {
+    setup();
+    const float gain[2][2] = {{5.25f, 5.50f}, {5.75f, 6.00f}};
+    memcpy(ui_settings.scope_gain_bits, gain, sizeof(gain));
+    scope_load_gain_scale();
+    for (unsigned ch = 0; ch < 2; ++ch) {
+        for (unsigned r = 0; r < 9; ++r) {
+            scope_vdiv_ch[ch] = r;
+            for (unsigned probe = 0; probe < 2; ++probe) {
+                scope_probe_x10[ch] = probe;
+                double k = 1e6 * (probe ? 10 : 1) / (255.0 * gain[ch][r >= 4] * scope_vdiv_range_code[r]);
+                int mv = (int)(40.0 * k + 0.5);
+                assert(scope_raw_delta_mv(ch, 168) == mv && scope_raw_delta_mv(ch, 88) == -mv);
+                assert(scope_rms_raw_mv(ch, 40) == (unsigned)mv && scope_raw_span_mv(ch, 40) == (unsigned)mv);
+                assert(scope_sample_mean_mv(ch, 295, 2) == (int)(19.5 * k + 0.5));
+            }
+        }
+        scope_vdiv_ch[ch] = 5;
+        scope_probe_x10[ch] = 0;
+        ui.scope_trigger_source = ch + 1;
+        ui.scope_trigger_level = 128;
+        scope_adjust_trigger_level(1);
+        assert(scope_trigger_tenths(ch) == 1 && ui.scope_trigger_level == 128 +
+            (unsigned)(100.0 * 255 * gain[ch][1] * 20 / 1e6 + 0.5));
+    }
+    memset(ui_settings.scope_gain_bits, 0, sizeof(gain));
+    scope_load_gain_scale();
+    assert(scope_raw_delta_mv(1, 168) == 1508); // unchanged for existing HW4 settings
+}
+#endif
+
 static void test_ground_calibration(void) {
     setup();
     scope_vdiv_ch[0] = 5;
@@ -918,6 +950,11 @@ static void test_ground_calibration(void) {
     for (unsigned ch = 0; ch < 2; ++ch)
         for (unsigned r = 0; r < 9; ++r) ui_settings.scope_bias[ch][r] = 1861;
     for (unsigned pass = 0; pass < 3; ++pass) {
+        ui_settings.scope_bias_source[0] = SETTINGS_BIAS_STOCK;
+        ui_settings.scope_bias_source[1] = SETTINGS_BIAS_UNKNOWN;
+#if HW_TARGET_HW40
+        ui_settings.scope_scale_source[0] = SETTINGS_BIAS_STOCK;
+#endif
         capture_ready = pass != 2;
         scope_auto_zero_begin(1);
         for (unsigned step = 0; scope_auto_zero_active && step < 1200; ++step) {
@@ -931,6 +968,11 @@ static void test_ground_calibration(void) {
         }
         assert(!scope_auto_zero_active && !ui.running);
         assert(scope_cal.failed == (pass != 0));
+        assert(ui_settings.scope_bias_source[0] == (pass ? SETTINGS_BIAS_STOCK : SETTINGS_BIAS_CALIBRATED));
+        assert(ui_settings.scope_bias_source[1] == SETTINGS_BIAS_UNKNOWN);
+#if HW_TARGET_HW40
+        assert(ui_settings.scope_scale_source[0] == SETTINGS_BIAS_STOCK);
+#endif
         assert(flush_count == 1 && configured_range[0] == 5 && configured_range[1] == 3);
         for (unsigned r = 0; r < 9; ++r) {
             assert(ui_settings.scope_bias[0][r] == 1854 + 2*r);
@@ -1006,6 +1048,9 @@ int main(void) {
     assert(clipped_lines == 2 && clipped[0] == 0 && clipped[2] == 100);
     test_hardware_timing();
     test_ground_calibration();
+#if HW_TARGET_HW40
+    test_stock_voltage_scale();
+#endif
     test_frequency();
     test_roll_frequencies();
     test_capture_ownership();
