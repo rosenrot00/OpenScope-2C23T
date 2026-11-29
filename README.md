@@ -38,7 +38,7 @@ In addition to the stock multimeter, oscilloscope, and signal generator function
 - **USB serial (CDC) telemetry and remote control** with 300-point scope traces and signal-generator controls while viewing the scope.
   The community-developed Windows companion [FNIRSI 2C23T Studio](https://github.com/Daddelgreis74/fnirsi-2c23t-studio) uses this interface for live measurements, data logging, remote controls, and screenshots.
   `SCOPE:FREQ?` returns the two frequency readouts as shown on the device, e.g. `$FREQ,0.4Hz,--`. A dash pair means there is no valid measurement. The existing `$SCOPE` stream keeps its integer-Hz format.
-  Every `MODE:` command reports `HOLD` with an empty value until the meter sends a valid reading. Temperature units are explicitly `DEGC` and `DEGF`. `GEN:DUTY:<percent>` reports the accepted setting as `$DUTY,<percent>`, also available via `GEN:DUTY:?`, without changing the `$GEN` format.
+  After a DMM measurement mode change, `$DMM` telemetry reports `HOLD` with an empty value and unit (for example, `$DMM,DCV,,,HOLD`) until the meter sends a valid reading. Temperature units are explicitly `DEGC` and `DEGF`. `GEN:DUTY:<percent>` reports the accepted setting as `$DUTY,<percent>`, also available via `GEN:DUTY:?`, without changing the `$GEN` format.
 - **In-app firmware update** by copying a matching `F2C23T*.bin` file to the exposed USB storage.
 - **Screenshot capture** to the device storage by long-pressing `SAVE` (saved as `IMG_NN.BMP`), with the USB `SHOT` command and remote button presses via `KEY:<NAME>`.
 - **Read-only bootloader export** from Settings, with hardware-specific backups and CRC32 metadata.
