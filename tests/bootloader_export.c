@@ -250,6 +250,29 @@ static void test_export(uint16_t sector_bytes, uint8_t type, uint8_t spc) {
            (fat.type == FAT_TYPE_32));
 }
 
+// The bootloader image is far below 64 KiB, so export sizes that are multiples
+// of 64 KiB are exercised through the data writer directly. The remaining size
+// must not be truncated to 16 bits (it would read as zero and stall the loop).
+static void test_export_data_64k_multiple(uint16_t sector_bytes, uint8_t spc, uint32_t size) {
+    static uint8_t data[128u * 1024u];
+    raw_fat_volume_t fat = setup(sector_bytes, FAT_TYPE_12, spc);
+    uint32_t cluster_bytes = (uint32_t)sector_bytes * spc;
+    uint16_t clusters = (uint16_t)((size + cluster_bytes - 1u) / cluster_bytes);
+
+    assert(size <= sizeof(data) && !(size % 65536u) && clusters <= SCREENSHOT_CLUSTER_COUNT);
+    for (uint32_t i = 0; i < size; ++i) data[i] = (uint8_t)(i * 13u + (i >> 9));
+    assert(raw_fat_find_free_clusters(&fat, clusters));
+    // A stalled loop would write forever: fail the write well past what is needed.
+    fail_write = size / sector_bytes + 8u;
+    assert(raw_fat_export_data(&fat, 0, data, size, progress) == BOOT_EXPORT_OK);
+    assert(last_progress == 90 && writes <= size / sector_bytes + 1u);
+    for (uint32_t offset = 0; offset < size; offset += cluster_bytes) {
+        uint32_t bytes = size - offset < cluster_bytes ? size - offset : cluster_bytes;
+        assert(!memcmp(disk + raw_fat_cluster_lba(&fat, raw_screenshot_clusters[offset / cluster_bytes]) *
+                       sector_bytes, data + offset, bytes));
+    }
+}
+
 static void test_failures(void) {
     raw_fat_volume_t fat = setup(512, FAT_TYPE_12, 1);
     readable = 0;
@@ -735,6 +758,10 @@ int main(void) {
     test_export(4096, FAT_TYPE_12, 2);
     test_export(512, FAT_TYPE_16, 1);
     test_export(512, FAT_TYPE_32, 1);
+    test_export_data_64k_multiple(512, 1, 65536u);
+    test_export_data_64k_multiple(512, 1, 131072u);
+    test_export_data_64k_multiple(4096, 1, 65536u);
+    test_export_data_64k_multiple(4096, 1, 131072u);
     test_failures();
     test_screenshot();
     test_screenshot_failure_reasons();

@@ -1471,7 +1471,13 @@ static boot_export_result_t raw_fat_export_data(const raw_fat_volume_t *fat,
     while (offset < size) {
         uint32_t lba = raw_fat_cluster_lba(fat, raw_screenshot_clusters[index++]);
         for (uint8_t s = 0; s < fat->sectors_per_cluster && offset < size; ++s) {
-            uint16_t chunk = min_u16(fat->bytes_per_sector, (uint16_t)(size - offset));
+            // Compare as 32 bits: a remaining size that is a multiple of 64 KiB
+            // would truncate to zero. The offset would then never advance and
+            // the outer loop would keep taking the next raw_screenshot_clusters
+            // entry, past its end, writing zero-filled sectors at arbitrary
+            // volume addresses.
+            uint32_t left = size - offset;
+            uint16_t chunk = left < fat->bytes_per_sector ? (uint16_t)left : fat->bytes_per_sector;
             uint32_t addr = (lba + s) * (uint32_t)fat->bytes_per_sector;
             buf_zero(msc_root_shadow, fat->bytes_per_sector);
             buf_copy(msc_root_shadow, data + offset, chunk);
