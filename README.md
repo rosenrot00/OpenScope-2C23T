@@ -4,8 +4,6 @@ Custom firmware for the F2C23T handheld multimeter, oscilloscope, and signal gen
 
 The goal of this repository is to provide an open, improved firmware base for the device with a cleaner UI, better controls, USB storage support, screenshots, in-app firmware updates, and separate builds for the known hardware revisions.
 
-This firmware is still under active development. Use it at your own risk.
-
 ## Screenshots
 
 | | | |
