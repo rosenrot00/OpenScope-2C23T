@@ -36,7 +36,11 @@ enum {
 
 static const uint8_t dmm_mode_command[] = {
     0x14, 0x0C, 0x0D, 0x0B, 0x0E, 0x0A, 0x13,
-    0x12, 0x12, 0x10, 0x11, 0x15, 0x16,
+    0x12, 0x12,
+    [DMM_MODE_DC_HI_CURR] = 0x10,
+    [DMM_MODE_DC_LO_CURR] = 0x11,
+    [DMM_MODE_AC_HI_CURR] = 0x15,
+    [DMM_MODE_AC_LO_CURR] = 0x16,
 };
 
 static const uint8_t dmm_segment_codes[] = {
@@ -833,8 +837,6 @@ static void dmm_send_mode_command(uint8_t mode_index) {
 }
 
 void dmm_set_mode(uint8_t mode_index) {
-    uint8_t previous_mode;
-
     if (mode_index >= (uint8_t)sizeof(dmm_mode_command)) {
         return;
     }
@@ -843,7 +845,6 @@ void dmm_set_mode(uint8_t mode_index) {
     }
 
     dmm_resume_power();
-    previous_mode = dmm_current_mode;
     dmm_current_mode = mode_index;
     dmm_valid = 0;
     dmm_synthetic_valid = 0;
@@ -854,11 +855,6 @@ void dmm_set_mode(uint8_t mode_index) {
     dmm_rx_reset_counters();
     dmm_apply_missing_uart_fallback();
     dmm_settle_ms = DMM_MODE_SWITCH_SETTLE_MS;
-    if (mode_index == 12u && previous_mode != 11u) {
-        // Original UI reaches DC low current through AC low first; keep that low-range latch.
-        dmm_send_mode_command(11u);
-        delay_ms(30);
-    }
     dmm_send_mode_command(mode_index);
 }
 

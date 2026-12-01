@@ -42,7 +42,7 @@
 // The build sets this (see VERSION in the Makefile); the literal is the
 // fallback for host builds, and tests/dmm.c checks the two agree.
 #ifndef FIRMWARE_VERSION_TEXT
-#define FIRMWARE_VERSION_TEXT "v2026.11.12"
+#define FIRMWARE_VERSION_TEXT "v2026.12.1"
 #endif
 #ifndef SCOPE_UI_SAFE_STUB
 #define SCOPE_UI_SAFE_STUB 1
@@ -597,9 +597,9 @@ static const struct {
     {3, {DMM_MODE_DCV, DMM_MODE_ACV, DMM_MODE_RES}},
     {2, {DMM_MODE_DIODE, DMM_MODE_CAP}},
     {3, {DMM_MODE_TEMP, DMM_MODE_TEMP_F, DMM_MODE_LIVE}},
-    {4, {DMM_MODE_AC_HI_CURR, DMM_MODE_DC_HI_CURR, DMM_MODE_AC_LO_CURR, DMM_MODE_DC_LO_CURR}},
+    {4, {DMM_MODE_DC_HI_CURR, DMM_MODE_DC_LO_CURR, DMM_MODE_AC_HI_CURR, DMM_MODE_AC_LO_CURR}},
 };
-static uint8_t dmm_group_choice[DMM_GROUP_COUNT] = {0, 0, 0, 1};
+static uint8_t dmm_group_choice[DMM_GROUP_COUNT];
 
 enum {
     GEN_PARAM_WAVE,
@@ -8490,7 +8490,8 @@ static void dmm_apply_selected_mode(uint8_t mode) {
     uint8_t group = dmm_mode_group(mode, &choice);
     uint8_t scale_only = ui.mode == UI_MODE_DMM && ui.overlay == UI_OVERLAY_NONE &&
                          mode != ui.dmm_mode && dmm_is_temperature(mode) && dmm_is_temperature(ui.dmm_mode);
-    if (group < DMM_GROUP_COUNT) dmm_group_choice[group] = choice;
+    // Stock always enters the current group at DC high; the other keys recall their choice.
+    if (group < DMM_GROUP_COUNT && group != DMM_GROUP_CURRENT) dmm_group_choice[group] = choice;
     ui.dmm_mode = mode;
     ui.auto_range = mode == DMM_MODE_AUTO;
     dmm_hold_active = 0;

@@ -505,6 +505,10 @@ static void test_cdc_mode_and_duty(void) {
     assert(remote_dmm_mode == DMM_MODE_TEMP);
     handle_cdc_rx_command("MODE:LIVE");
     assert(remote_dmm_mode == DMM_MODE_LIVE && remote_dmm_mode_calls == 7u);
+    handle_cdc_rx_command("MODE:DCA");
+    assert(remote_dmm_mode == DMM_MODE_DC_HI_CURR);
+    handle_cdc_rx_command("MODE:ACA");
+    assert(remote_dmm_mode == DMM_MODE_AC_HI_CURR);
 
     msc_test_setup();
     remote_freq = 2000;

@@ -2,6 +2,25 @@
 
 #include <stdint.h>
 
+// Stable mode IDs shared by settings, the UI and USB. These are not UART opcodes.
+enum {
+    DMM_MODE_AUTO,
+    DMM_MODE_DCV,
+    DMM_MODE_ACV,
+    DMM_MODE_RES,
+    DMM_MODE_DIODE,
+    DMM_MODE_CAP,
+    DMM_MODE_LIVE,
+    DMM_MODE_CONT,
+    DMM_MODE_TEMP,
+    DMM_MODE_AC_HI_CURR,
+    DMM_MODE_DC_HI_CURR,
+    DMM_MODE_AC_LO_CURR,
+    DMM_MODE_DC_LO_CURR,
+    DMM_MODE_TEMP_F, // UI only; the meter IC has one temperature command.
+    DMM_MODE_COUNT,
+};
+
 // Fixed-point values are scaled in the reported unit, including its prefix.
 enum { DMM_VALUE_SCALE = 10000 };
 

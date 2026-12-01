@@ -113,7 +113,7 @@ static void test_stock_decoding(void) {
 
     static const uint8_t commands[] = {
         0x14, 0x0C, 0x0D, 0x0B, 0x0E, 0x0A, 0x13,
-        0x12, 0x12, 0x10, 0x11, 0x15, 0x16,
+        0x12, 0x12, 0x15, 0x10, 0x16, 0x11,
     };
     assert(sizeof(commands) == sizeof(dmm_mode_command));
     assert(memcmp(commands, dmm_mode_command, sizeof(commands)) == 0);
@@ -396,17 +396,23 @@ static void test_dmm_group_selection(void) {
     assert(ui.dmm_mode == DMM_MODE_DIODE);
     dmm_step_group(DMM_GROUP_CURRENT, 1);
     assert(ui.dmm_mode == DMM_MODE_DC_HI_CURR);
+    assert(dmm_mode_command[ui_settings.dmm_mode] == 0x10);
     dmm_step_group(DMM_GROUP_CURRENT, 1);
-    assert(ui.dmm_mode == DMM_MODE_AC_LO_CURR);
-    dmm_step_all_modes(1);
     assert(ui.dmm_mode == DMM_MODE_DC_LO_CURR);
+    assert(dmm_mode_command[ui_settings.dmm_mode] == 0x11);
+    dmm_step_group(DMM_GROUP_CURRENT, 1);
+    assert(ui.dmm_mode == DMM_MODE_AC_HI_CURR);
+    assert(dmm_mode_command[ui_settings.dmm_mode] == 0x15);
+    dmm_step_all_modes(1);
+    assert(ui.dmm_mode == DMM_MODE_AC_LO_CURR);
+    assert(dmm_mode_command[ui_settings.dmm_mode] == 0x16);
     dmm_step_all_modes(1);
     assert(ui.dmm_mode == DMM_MODE_DCV);
     dmm_step_all_modes(-1);
-    assert(ui.dmm_mode == DMM_MODE_DC_LO_CURR);
+    assert(ui.dmm_mode == DMM_MODE_AC_LO_CURR);
     dmm_apply_selected_mode(DMM_MODE_AUTO);
     dmm_step_group(DMM_GROUP_CURRENT, 1);
-    assert(ui.dmm_mode == DMM_MODE_DC_LO_CURR);
+    assert(ui.dmm_mode == DMM_MODE_DC_HI_CURR);
     assert(dmm_sanitize_mode(DMM_MODE_CONT) == DMM_MODE_DIODE);
     dmm_apply_selected_mode(dmm_sanitize_mode(DMM_MODE_CONT));
     assert(ui.dmm_mode == DMM_MODE_DIODE && ui_settings.dmm_mode == DMM_MODE_DIODE);
