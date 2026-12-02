@@ -63,6 +63,9 @@ void battery_init(void);
 void battery_update(void);
 void battery_update_charging_status(void);
 uint16_t battery_millivolts(void);
+// Battery voltage measured against the internal 1.2 V reference, and VDDA.
+uint16_t battery_reference_millivolts(void);
+uint16_t battery_vdda_millivolts(void);
 uint8_t battery_percent(void);
 uint8_t battery_is_charging(void);
 

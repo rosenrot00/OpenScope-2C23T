@@ -66,6 +66,9 @@ endif
 ifeq ($(SCOPE_RATE_PROBE),1)
 CFLAGS += -DSCOPE_RATE_PROBE=1
 endif
+ifeq ($(BATTERY_REF_PROBE),1)
+CFLAGS += -DBATTERY_REF_PROBE=1
+endif
 ifeq ($(LEGACY_RING_TRIGGER):$(HW_TARGET_HW40),1:0)
 CFLAGS += -DLEGACY_RING_TRIGGER=1
 endif
@@ -83,7 +86,7 @@ LDFLAGS := \
 	-Wl,--gc-sections \
 	-Wl,-Map,$(BUILD)/$(PROJECT).map
 
-SRCS := src/startup.c src/board.c src/display.c src/font.c src/dmm.c src/dmm_text.c src/dmm_stats.c src/settings.c src/fpga.c src/scope.c src/siggen.c src/fw_update.c src/screenshot.c src/w25q.c src/usb_msc.c src/bootloader.c src/ui.c src/main.c src/fft.c src/arb_csv.c src/gfx.c src/ui_fonts.c
+SRCS := src/startup.c src/board.c src/display.c src/font.c src/dmm.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/settings.c src/fpga.c src/scope.c src/siggen.c src/fw_update.c src/screenshot.c src/w25q.c src/usb_msc.c src/bootloader.c src/ui.c src/main.c src/fft.c src/arb_csv.c src/gfx.c src/ui_fonts.c
 ifeq ($(HW_TARGET_HW40),1)
 FPGA_IMAGE := src/fpga_bitstream_hw4.c
 else
@@ -98,7 +101,7 @@ HOST_TEST_LINK := -Wl,-dead_strip
 else
 HOST_TEST_LINK := -Wl,--gc-sections -lm
 endif
-HOST_TEST_LINK += src/fpga_clock.c src/scope_timebase.c src/dmm_text.c src/dmm_stats.c
+HOST_TEST_LINK += src/fpga_clock.c src/scope_timebase.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c
 HOST_TEST_BINS := $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloader-hw4 \
                   $(BUILD_ROOT)/tests/bootloader_export-old $(BUILD_ROOT)/tests/bootloader_export-hw4 \
                   $(BUILD_ROOT)/tests/dmm-old $(BUILD_ROOT)/tests/dmm-hw4 \
@@ -113,7 +116,8 @@ HOST_TEST_BINS := $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloa
                   $(BUILD_ROOT)/tests/keys-old $(BUILD_ROOT)/tests/keys-hw4 \
                   $(BUILD_ROOT)/tests/fw_update-old $(BUILD_ROOT)/tests/fw_update-hw4 \
                   $(BUILD_ROOT)/tests/w25q-old $(BUILD_ROOT)/tests/w25q-hw4 \
-                  $(BUILD_ROOT)/tests/dmm_stats
+                  $(BUILD_ROOT)/tests/dmm_stats \
+                  $(BUILD_ROOT)/tests/battery_calc
 
 $(HOST_TEST_BINS): src/fpga_clock.c src/fpga_clock.h src/scope.h src/scope_timebase.h src/scope_timebase.c
 $(BUILD)/scope.o $(BUILD)/ui.o $(BUILD)/scope_timebase.o: src/scope_timebase.h
@@ -172,6 +176,7 @@ test: $(HOST_TEST_BINS) $(BUILD_ROOT)/tests/ring-trigger $(BUILD_ROOT)/tests/fpg
 	$(BUILD_ROOT)/tests/w25q-old
 	$(BUILD_ROOT)/tests/w25q-hw4
 	$(BUILD_ROOT)/tests/dmm_stats
+	$(BUILD_ROOT)/tests/battery_calc
 
 $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloader-hw4: tests/bootloader.c src/bootloader.c src/bootloader.h src/app_config.h
 	@mkdir -p $(dir $@)
@@ -210,6 +215,10 @@ $(BUILD_ROOT)/tests/%-hw4: tests/%.c src/ui.c src/settings.h src/fft.h src/gfx.c
 	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=1 $< src/gfx.c src/ui_fonts.c $(HOST_TEST_LINK) -o $@
 
 $(BUILD_ROOT)/tests/fft: tests/fft.c src/fft.c src/fft.h
+	@mkdir -p $(dir $@)
+	$(CLANG) $(HOST_TEST_FLAGS) $< $(HOST_TEST_LINK) -o $@
+
+$(BUILD_ROOT)/tests/battery_calc: tests/battery_calc.c src/battery_calc.c src/battery_calc.h
 	@mkdir -p $(dir $@)
 	$(CLANG) $(HOST_TEST_FLAGS) $< $(HOST_TEST_LINK) -o $@
 
@@ -333,6 +342,11 @@ release-hw4:
 	$(MAKE) BUILD=$(BUILD_ROOT)/hw4.0 APP_BASE=0x08007000 APP_FLASH_SIZE=0x00079000 FW_STAGE_BASE=0x08080000 HW_TARGET=hw4.0 HW_TARGET_HW40=1 all
 	@mkdir -p $(DIST)
 	cp $(BUILD_ROOT)/hw4.0/$(PROJECT).bin $(DIST)/F2C23T-$(VERSION)-HW4.0-08007000.bin
+
+# Test build: settings show the battery measured against VINTRV next to the usual value.
+.PHONY: hw4-battery-probe
+hw4-battery-probe:
+	$(MAKE) BUILD_ROOT=$(BUILD_ROOT)/hw4-battery VERSION=$(VERSION)-BAT BATTERY_REF_PROBE=1 release-hw4
 
 hw4-ch2raw:
 	$(MAKE) BUILD_ROOT=$(BUILD_ROOT)/hw4-ch2raw VERSION=$(VERSION)-T3R HW4_CH2_RAW_USB=1 HW4_LCD_QUIET_MIN_US=0 release-hw4

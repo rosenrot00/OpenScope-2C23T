@@ -28,6 +28,7 @@
 static uint8_t batt_pct = 87;
 uint8_t battery_percent(void) { return batt_pct; }
 uint16_t battery_millivolts(void) { return 3950; }
+uint16_t battery_reference_millivolts(void) { return 3930; }
 static uint8_t charging;
 uint8_t battery_is_charging(void) { return charging; }
 uint8_t usb_cdc_is_configured(void) { return charging; }

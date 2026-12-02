@@ -7649,7 +7649,6 @@ static void draw_settings_tile(uint8_t row, uint16_t x, uint16_t y, uint16_t w, 
 static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     char storage[20];
     char volts[12];
-    char number[12];
     uint16_t tw;
     int16_t right = (int16_t)(x + w - 12u);
     int16_t tx;
@@ -7666,9 +7665,16 @@ static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     }
     gfx_text((int16_t)(x + 42u), (int16_t)(y + 21u), &font_medium, FIRMWARE_VERSION_TEXT, D_TEXT, D_CARD);
 
+#if BATTERY_REF_PROBE
+    // Test build: the battery measured against VINTRV next to the ratiometric value.
+    const char *right_label = "Ref";
+    format_millivolts(battery_reference_millivolts(), storage);
+#else
+    const char *right_label = "USB drive";
     if (!ui.storage_known || !ui.storage_total_kb) {
         ui_text_copy(storage, "Storage --", sizeof(storage));
     } else {
+        char number[12];
         scope_format_u32(number, ui.storage_free_kb / 1024u);
         ui_text_copy(storage, number, sizeof(storage));
         ui_text_append(storage, ".", sizeof(storage));
@@ -7676,12 +7682,13 @@ static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
         ui_text_append(storage, number, sizeof(storage));
         ui_text_append(storage, " MB free", sizeof(storage));
     }
+#endif
     gfx_text_right(right, (int16_t)(y + 21u), &font_small, storage, D_SUB, D_CARD);
-    gfx_text_right(right, (int16_t)(y + 8u), &font_small, "USB drive", D_MUTED, D_CARD);
+    gfx_text_right(right, (int16_t)(y + 8u), &font_small, right_label, D_MUTED, D_CARD);
 
     format_millivolts(battery_millivolts(), volts);
     tw = gfx_text_width(&font_small, storage);
-    if (tw < gfx_text_width(&font_small, "USB drive")) tw = gfx_text_width(&font_small, "USB drive");
+    if (tw < gfx_text_width(&font_small, right_label)) tw = gfx_text_width(&font_small, right_label);
     right = (int16_t)(right - (int16_t)tw - 12);
     gfx_text_right(right, (int16_t)(y + 21u), &font_small, volts, D_SUB, D_CARD);
     gfx_text_right(right, (int16_t)(y + 8u), &font_small, "Battery", D_MUTED, D_CARD);
