@@ -7,30 +7,43 @@ typedef struct {
 
 static complex_t fft_work[FFT_SIZE];
 
-// taylor series trig approx
+#define FFT_PI_RAD 3.14159265f
+#define FFT_TWO_PI_RAD 6.2831853f
+#define FFT_HALF_PI_RAD 1.57079632f
+
+// Taylor series trig approx. The firmware links without libm, so sinf is not available.
 static float local_sin(float x) {
     // Normalize angle to (-PI, PI]
-    while (x > 3.14159265f)  x -= 6.2831853f;
-    while (x <= -3.14159265f) x += 6.2831853f;
-    
-    // Taylor series expansion for sin(x) = x - x^3/3! + x^5/5! - x^7/7!
+    while (x > FFT_PI_RAD)  x -= FFT_TWO_PI_RAD;
+    while (x <= -FFT_PI_RAD) x += FFT_TWO_PI_RAD;
+
+    // Fold into [-PI/2, PI/2] with sin(PI - x) = sin(x): the series is only accurate near zero,
+    // and near +-PI the error was large enough to put a phantom line into every FFT.
+    if (x > FFT_HALF_PI_RAD) x = FFT_PI_RAD - x;
+    if (x < -FFT_HALF_PI_RAD) x = -FFT_PI_RAD - x;
+
+    // sin(x) = x - x^3/3! + x^5/5! - x^7/7! + x^9/9! - x^11/11!, error below 1e-7 at PI/2
     float x2 = x * x;
     float term = x;
     float sum = x;
-    
+
     term = (term * x2) / 6.0f;    // x^3 / 3!
     sum -= term;
     term = (term * x2) / 20.0f;   // x^5 / 5!
     sum += term;
     term = (term * x2) / 42.0f;   // x^7 / 7!
     sum -= term;
-    
+    term = (term * x2) / 72.0f;   // x^9 / 9!
+    sum += term;
+    term = (term * x2) / 110.0f;  // x^11 / 11!
+    sum -= term;
+
     return sum;
 }
 
 static float local_cos(float x) {
     // cos(x) = sin(x + PI/2)
-    return local_sin(x + 1.57079632f);
+    return local_sin(x + FFT_HALF_PI_RAD);
 }
 
 static float local_atan2(float y, float x) {
