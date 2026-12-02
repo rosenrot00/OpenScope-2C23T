@@ -11,6 +11,13 @@ static uint32_t cfg, misc1, misc3;
 #define RCC_CFGR2 misc1
 #define RCC_MISC3 misc3
 
+// Mode commands go out through USART3: always ready (TXE, bit 7), last byte kept.
+static uint32_t usart_sts = 1u << 7, usart_dt;
+#undef USART_STS
+#undef USART_DT
+#define USART_STS(base) usart_sts
+#define USART_DT(base) usart_dt
+
 // Test the real decoder without Cortex-M interrupt instructions or MMIO calls.
 #define __asm__
 #define volatile(...)
@@ -588,7 +595,40 @@ static void test_initial_uart_baud(void) {
     cfg = misc3 = 0;
 }
 
+// A reading the meter IC stopped confirming must not stay on screen as if it
+// were live: 0.000 V from before the probe touched a live wire is dangerous.
+// Main-loop passes of 20 ms, as on the device.
+static void advance_ms(uint32_t ms) {
+    for (uint32_t t = 0; t < ms; t += 20u) {
+        dmm_tick(20u);
+    }
+}
+
+static void test_reading_goes_stale_without_frames(void) {
+    uint8_t frame[9];
+
+    setup(1);
+    make_frame("1234", 2, 0, 0, 2, frame);
+    assert(parse_frame(frame) && dmm_has_reading());
+    dmm_started = dmm_powered = 1;
+    dmm_settle_ms = 0;
+    dmm_tick(5000u); // one stalled main-loop pass (screenshot, staging) is not silence
+    assert(dmm_has_reading());
+    assert(parse_frame(frame) || dmm_has_reading()); // an unchanged frame still confirms it
+    advance_ms(DMM_STALE_MS - 20u);
+    assert(dmm_has_reading());
+    assert(parse_frame(frame) || dmm_has_reading());
+    advance_ms(DMM_STALE_MS - 20u);
+    assert(dmm_has_reading());
+    advance_ms(20u);
+    assert(!dmm_has_reading() && !dmm_value_is_numeric());
+    assert(dmm_baud_locked); // the UART clock was right; only the reading is old
+    assert(parse_frame(frame) && dmm_has_reading());
+    dmm_started = dmm_powered = 0;
+}
+
 int main(void) {
+    test_reading_goes_stale_without_frames();
     test_initial_uart_baud();
     test_stock_decoding();
     test_display_units_are_si();

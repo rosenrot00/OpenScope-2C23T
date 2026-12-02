@@ -167,6 +167,20 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
     }
 }
 
+// A new reading and a reading that just went stale both change what the
+// screen and the USB telemetry must show.
+static void service_dmm(uint32_t elapsed_ms) {
+    if (dmm_poll()) {
+        dmm_beep_service(0);
+        ui_dmm_measurement_updated();
+        ui_dmm_send_usb_telemetry();
+    }
+    if (dmm_tick(elapsed_ms)) {
+        ui_dmm_measurement_updated();
+        ui_dmm_send_usb_telemetry();
+    }
+}
+
 int main(void) {
     board_init();
     siggen_shutdown();
@@ -190,14 +204,9 @@ int main(void) {
         uint32_t now = board_millis();
         uint32_t elapsed_ms = now - last_tick;
         last_tick = now;
-        if (dmm_poll()) {
-            dmm_beep_service(0);
-            ui_dmm_measurement_updated();
-            ui_dmm_send_usb_telemetry();
-        }
+        service_dmm(elapsed_ms);
         uint32_t events = input_take_event();
         if (events & KEY_POWER) shutdown_now(1);
-        dmm_tick(elapsed_ms);
         // Account for the previous interval before a key starts a new timeout.
         ui_tick(elapsed_ms);
         if (events) {

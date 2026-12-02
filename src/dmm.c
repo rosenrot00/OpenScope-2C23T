@@ -1,4 +1,5 @@
 #include "dmm.h"
+#include "dmm_text.h"
 
 #include "board.h"
 #include "clock_tree.h"
@@ -27,6 +28,12 @@ enum {
     DMM_BAUD_RETRY_MS = 600,
     DMM_MODE_SWITCH_SETTLE_MS = 120,
     DMM_POWER_SETTLE_MS = 45,
+    // The meter IC reports continuously. A reading it has not confirmed for this
+    // long is no longer current and must not stay on screen as if it were live.
+    DMM_STALE_MS = 3000,
+    // A blocking step (screenshot, update staging) can stall the main loop for
+    // seconds; that is not the meter going quiet, so one tick counts at most this.
+    DMM_STALE_TICK_MAX_MS = 250,
     DMM_HW4_MODE_GATE_PIN = 1u << 10,
 };
 
@@ -72,6 +79,7 @@ static uint8_t dmm_current_mode;
 static uint8_t dmm_valid;
 static uint8_t dmm_synthetic_valid;
 static uint8_t dmm_numeric_valid;
+static uint16_t dmm_reading_age_ms;
 static uint8_t dmm_baud_index;
 static uint8_t dmm_baud_locked;
 static uint16_t dmm_retry_ms;
@@ -86,7 +94,6 @@ static char dmm_unit[6] = "V";
 static uint8_t dmm_unit_fahrenheit;
 static char dmm_status[9] = "B0 RX00";
 
-static void text_copy(char *dst, const char *src, uint8_t max_len);
 static uint8_t format_unit(uint8_t flags_a, uint8_t flags_b, uint8_t flags_c, char out[6]);
 static void dmm_send_mode_command(uint8_t mode_index);
 
@@ -185,19 +192,6 @@ static char decode_segment(uint8_t segment) {
     return '?';
 }
 
-static uint8_t char_is_digit(char c) {
-    return c >= '0' && c <= '9';
-}
-
-static uint8_t text_equal(const char *a, const char *b) {
-    while (*a && *b) {
-        if (*a++ != *b++) {
-            return 0;
-        }
-    }
-    return *a == *b;
-}
-
 static uint8_t parse_fixed_units(const char *text, int32_t *value) {
     uint8_t negative = 0;
     uint8_t seen_dot = 0;
@@ -257,18 +251,6 @@ static uint8_t parse_fixed_units(const char *text, int32_t *value) {
         *value = -*value;
     }
     return 1;
-}
-
-static void text_copy(char *dst, const char *src, uint8_t max_len) {
-    uint8_t i = 0;
-    if (!max_len) {
-        return;
-    }
-    while (i < (uint8_t)(max_len - 1u) && src[i]) {
-        dst[i] = src[i];
-        ++i;
-    }
-    dst[i] = 0;
 }
 
 static void default_unit_for_mode(uint8_t mode, char out[6]) {
@@ -397,41 +379,6 @@ static uint8_t format_unit(uint8_t flags_a, uint8_t flags_b, uint8_t flags_c, ch
         }
     }
     return (uint8_t)(kind == 'D');
-}
-
-static uint8_t text_has_char(const char *text, char needle) {
-    while (*text) {
-        if (*text++ == needle) {
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static uint8_t text_alpha_count(const char *text) {
-    uint8_t count = 0;
-
-    while (*text) {
-        if (!char_is_digit(*text) && *text != '.') {
-            ++count;
-        }
-        ++text;
-    }
-    return count;
-}
-
-static void normalize_plain_numeric_text(char text[10]) {
-    uint8_t start = 0;
-
-    if (!text[0] || text_has_char(text, '.')) {
-        return;
-    }
-    while (text[start] == '0' && text[start + 1u]) {
-        ++start;
-    }
-    if (start) {
-        text_copy(text, &text[start], 10);
-    }
 }
 
 static void dmm_apply_missing_uart_fallback(void) {
@@ -666,6 +613,7 @@ static uint8_t parse_frame(const uint8_t frame[DMM_FRAME_LEN]) {
     dmm_value_fixed = new_fixed;
     dmm_valid = 1;
     dmm_synthetic_valid = 0;
+    dmm_reading_age_ms = 0;
     dmm_unit_fahrenheit = new_fahrenheit;
     return changed;
 }
@@ -883,9 +831,32 @@ uint8_t dmm_poll(void) {
     return parse_frame(frame);
 }
 
-void dmm_tick(uint32_t elapsed_ms) {
+// Drop a real reading the meter has stopped confirming and ask it again.
+// Fallback readings (no UART at all) are not confirmed by frames and never age.
+static uint8_t dmm_age_reading(uint32_t elapsed_ms) {
+    if (!dmm_valid || dmm_synthetic_valid) {
+        dmm_reading_age_ms = 0;
+        return 0;
+    }
+    if (elapsed_ms > DMM_STALE_TICK_MAX_MS) {
+        elapsed_ms = DMM_STALE_TICK_MAX_MS;
+    }
+    if (elapsed_ms < (uint32_t)DMM_STALE_MS - dmm_reading_age_ms) {
+        dmm_reading_age_ms = (uint16_t)(dmm_reading_age_ms + elapsed_ms);
+        return 0;
+    }
+    dmm_reading_age_ms = 0;
+    dmm_valid = 0;
+    dmm_numeric_valid = 0;
+    dmm_send_mode_command(dmm_current_mode);
+    return 1;
+}
+
+uint8_t dmm_tick(uint32_t elapsed_ms) {
+    uint8_t went_stale;
+
     if (!dmm_started || !dmm_powered) {
-        return;
+        return 0;
     }
     if (dmm_settle_ms) {
         dmm_rx_clear(0);
@@ -895,17 +866,18 @@ void dmm_tick(uint32_t elapsed_ms) {
             dmm_settle_ms = (uint16_t)(dmm_settle_ms - elapsed_ms);
         }
         dmm_format_status();
-        return;
+        return 0;
     }
+    went_stale = dmm_age_reading(elapsed_ms);
     if (dmm_baud_locked) {
         dmm_format_status();
-        return;
+        return went_stale;
     }
 
     if (elapsed_ms < (uint32_t)DMM_BAUD_RETRY_MS - dmm_retry_ms) {
         dmm_retry_ms += (uint16_t)elapsed_ms;
         dmm_format_status();
-        return;
+        return went_stale;
     }
 
     dmm_retry_ms = 0;
@@ -913,6 +885,7 @@ void dmm_tick(uint32_t elapsed_ms) {
     dmm_uart_apply_brr(dmm_current_brr());
     dmm_send_mode_command(dmm_current_mode);
     dmm_format_status();
+    return went_stale;
 }
 
 uint8_t dmm_has_reading(void) {
@@ -944,7 +917,6 @@ const char *dmm_unit_text(void) {
 uint8_t dmm_unit_is_fahrenheit(void) {
     return dmm_unit_fahrenheit;
 }
-
 
 const char *dmm_mode_name(void) {
     static const char *const names[] = {
