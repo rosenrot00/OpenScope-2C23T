@@ -10166,7 +10166,11 @@ static void ui_open_mode_menu_item(uint8_t index) {
         index = 0;
     }
     ui.menu_index = index;
-    if (index < 3u) {
+    if (index < 3u && index == (uint8_t)ui.mode) { // back to the running tool: keep its state
+        ui.overlay = UI_OVERLAY_NONE;
+        ui.chrome_visible = 0;
+        if (ui.mode == UI_MODE_DMM) dmm_set_mode(dmm_wire_mode_for_ui(ui.dmm_mode)); // paused by the menu
+    } else if (index < 3u) {
         ui_switch_mode((ui_mode_t)index);
     } else {
         ui.overlay = UI_OVERLAY_SETTINGS;

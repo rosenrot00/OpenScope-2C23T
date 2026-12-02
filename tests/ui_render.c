@@ -34,6 +34,21 @@ uint32_t load_counter_elapsed(uint32_t start, uint32_t end) { return start - end
 void fw_update_status(fw_update_status_t *s) { memset(s, 0, sizeof(*s)); }
 uint8_t arb_file_count(void) { return 0; }
 const char *arb_file_name(uint8_t index) { (void)index; return ""; }
+// Mode switches touch the generator, scope and USB: no hardware on the host.
+void gpio_config_mask(uint32_t base, uint16_t mask, uint8_t cfg) { (void)base; (void)mask; (void)cfg; }
+void scope_hw_configure_channels(uint8_t timebase, uint8_t ch1_vdiv, uint8_t ch2_vdiv, uint8_t ch1_dc, uint8_t ch2_dc, uint16_t ch1_dac, uint16_t ch2_dac, uint8_t timer_roll) {
+    (void)timebase; (void)ch1_vdiv; (void)ch2_vdiv; (void)ch1_dc; (void)ch2_dc; (void)ch1_dac; (void)ch2_dac; (void)timer_roll;
+}
+void scope_hw_slow_start(uint8_t timebase) { (void)timebase; }
+void scope_hw_slow_stop(void) {}
+void settings_note(const settings_state_t *settings) { (void)settings; }
+void siggen_configure(uint8_t enabled, uint8_t wave, uint32_t freq_hz, uint8_t duty_percent,
+                      uint8_t amplitude_tenths_v) {
+    (void)enabled; (void)wave; (void)freq_hz; (void)duty_percent; (void)amplitude_tenths_v;
+}
+void siggen_shutdown(void) {}
+void delay_ms(uint32_t ms) { (void)ms; }
+void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) { (void)data; (void)len; }
 
 // Run the actual collect/render paths, but not the MMIO DMA flush.
 static void render(ui_render_job_t job) {
@@ -484,7 +499,21 @@ static void test_scope_measure_softkey_layout(void) {
     }
 }
 
+// MENU, then OK on the tool already running, must only close the menu: it
+// used to restart the meter in AUTO with HOLD, REL and MIN/AVG/MAX cleared.
+static void test_menu_back_to_same_tool_keeps_state(void) {
+    ui.mode = UI_MODE_DMM;
+    ui.dmm_mode = DMM_MODE_DIODE;
+    dmm_hold_active = 1;
+    ui.overlay = UI_OVERLAY_MODE_MENU;
+    dmm_pause_for_menu_overlay();
+    ui_open_mode_menu_item((uint8_t)UI_MODE_DMM);
+    assert(ui.overlay == UI_OVERLAY_NONE && ui.mode == UI_MODE_DMM);
+    assert(ui.dmm_mode == DMM_MODE_DIODE && dmm_hold_active);
+}
+
 int main(void) {
+    test_menu_back_to_same_tool_keeps_state();
     test_low_current_bar();
     test_bar_ratios();
     test_status_snapshot();
