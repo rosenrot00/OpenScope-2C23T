@@ -178,6 +178,8 @@ To flash the firmware with the built-in bootloader:
 7. Wait until the copy has finished and the device has flashed the firmware.
 8. Restart the device.
 
+**macOS:** copying the file in Finder or with `cp` usually does nothing and the screen stays at `BootLoader 0%`. The bootloader only accepts data written after the file's directory entry, and macOS writes them the other way round. With the device in bootloader mode, run `sudo tools/iap_flash_mac.sh <file>.bin` instead; it writes the sectors in the order the bootloader expects. Later in-app updates are not affected.
+
 The bootloader is not modified by this firmware. If the application firmware does not boot, you should still be able to enter bootloader mode again with `MENU` + power and flash another firmware file. In normal use this means there is no permanent brick risk from flashing the application firmware.
 
 ## In-App Firmware Update
