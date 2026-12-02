@@ -1641,16 +1641,15 @@ static uint8_t raw_fat_release_chain(const raw_fat_volume_t *fat, uint32_t clust
     return !count || raw_fat_write_cluster_range(fat, 0, count, 1);
 }
 
-// Marks the short entry at addr deleted, then the LFN entries in front of it:
-// ordinals 1, 2, ... up to the one flagged 0x40 (20 at most), all carrying the
-// short name's checksum. The walk stays inside the directory region (FAT32: cluster).
+// Marks the short entry at addr and its LFN entries in front of it deleted (ordinals 1, 2, ...
+// up to 0x40, 20 at most, same checksum), within the directory region; writes changed sectors only.
 static uint8_t raw_fat_mark_deleted(const raw_fat_volume_t *fat, uint32_t addr, uint8_t checksum) {
     uint32_t bps = fat->bytes_per_sector;
     uint32_t span = bps * fat->sectors_per_cluster;
     uint32_t floor = fat->type == FAT_TYPE_32 ?
         fat->data_lba * bps + (addr - fat->data_lba * bps) / span * span : fat->root_lba * bps;
     uint32_t loaded = UINT32_MAX;
-    uint8_t done = 0;
+    uint8_t done = 0, dirty = 0;
 
     for (uint8_t ordinal = 0; !done; ++ordinal, addr -= 32u) {
         uint32_t base = addr & ~(uint32_t)(MSC_SECTOR_SIZE - 1u);
@@ -1660,6 +1659,7 @@ static uint8_t raw_fat_mark_deleted(const raw_fat_volume_t *fat, uint32_t addr, 
                 return 0;
             }
             loaded = base;
+            dirty = 0;
         }
         uint8_t *entry = &raw_write_sector[addr - base];
         if (ordinal && (entry[11] != 0x0Fu || entry[13] != checksum ||
@@ -1668,14 +1668,14 @@ static uint8_t raw_fat_mark_deleted(const raw_fat_volume_t *fat, uint32_t addr, 
         }
         done = (ordinal && (entry[0] & 0x40u)) || ordinal == 20u || addr < floor + 32u;
         entry[0] = 0xE5u;
+        dirty = 1;
     }
-    return w25q_write_sector(loaded, raw_write_sector);
+    return !dirty || w25q_write_sector(loaded, raw_write_sector);
 }
 
-// Deleting only the short entry would leak the image's clusters and leave
-// orphaned LFN entries on every update. The entry is checked to still be a
-// .BIN file and is marked deleted before its chain is freed, so a failure
-// leaves lost clusters at worst, never an entry pointing at free space.
+// Deleting only the short entry leaked the image's clusters and LFN entries on every update.
+// The entry (still a .BIN?) is marked deleted before its chain is freed, so a failure leaves
+// lost clusters at worst, never an entry pointing at free space.
 static void raw_fat_delete_update_file(uint32_t byte_addr) {
     raw_fat_volume_t fat;
     uint8_t entry[32];
