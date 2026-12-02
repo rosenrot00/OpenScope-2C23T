@@ -17,6 +17,7 @@
 #include "fft.h"
 #include "gfx.h"
 #include "ui_icons.h"
+#include "ui_palette.h"
 #include "arb_csv.h"
 
 #include <stdint.h>
@@ -545,41 +546,6 @@ enum {
     SCOPE_CURSOR_COUNT,
 };
 
-static const uint16_t C_BG = RGB565(2, 4, 8);
-static const uint16_t C_TOP = RGB565(8, 14, 22);
-static const uint16_t C_GRID = RGB565(26, 36, 48);
-static const uint16_t C_TEXT = RGB565(250, 252, 255);
-static const uint16_t C_MUTED = RGB565(148, 163, 184);
-static const uint16_t C_WARN = RGB565(244, 63, 94);
-static const uint16_t C_CH1 = RGB565(250, 204, 21);
-static const uint16_t C_CH2 = RGB565(0, 242, 254);
-static const uint16_t C_DMM = RGB565(52, 211, 153);
-static const uint16_t C_SCOPE = RGB565(56, 189, 248);
-static const uint16_t C_GEN = RGB565(192, 132, 252);
-
-// Modern UI palette (multimeter, menu, settings, scope).
-static const uint16_t D_BG = RGB565(11, 14, 19);
-static const uint16_t D_CARD = RGB565(21, 26, 34);
-static const uint16_t D_TRACK = RGB565(38, 45, 58);
-static const uint16_t D_TEXT = RGB565(243, 245, 249);
-static const uint16_t D_SUB = RGB565(199, 207, 219);
-static const uint16_t D_MUTED = RGB565(138, 148, 166);
-static const uint16_t D_ACCENT = RGB565(90, 200, 250);
-static const uint16_t D_ACCENT_TINT = RGB565(31, 58, 73);
-static const uint16_t D_AMBER = RGB565(255, 181, 71);
-static const uint16_t D_RED = RGB565(255, 92, 108);
-static const uint16_t D_RED_TEXT = RGB565(255, 122, 134);
-static const uint16_t D_RED_CARD = RGB565(58, 18, 25);
-static const uint16_t D_RED_SUB = RGB565(255, 201, 207);
-static const uint16_t D_GREEN = RGB565(52, 211, 153);
-static const uint16_t D_GREEN_CARD = RGB565(16, 36, 28);
-static const uint16_t D_GREEN_TINT = RGB565(27, 68, 52);
-static const uint16_t D_GREEN_SUB = RGB565(185, 233, 211);
-static const uint16_t D_GEN = RGB565(167, 139, 250);
-static const uint16_t D_SCOPE = RGB565(52, 211, 153);
-static const uint16_t D_PLOT = RGB565(14, 18, 25);
-static const uint16_t D_PLOT_DOT = RGB565(52, 62, 78);
-static const uint16_t D_PLOT_AXIS = RGB565(86, 100, 118);
 
 enum {
     DMM_GROUP_VOLTAGE,
@@ -7361,9 +7327,6 @@ enum {
 // Key hints and dialogs shared by the menu, settings and pop-ups.
 // ---------------------------------------------------------------------------
 
-static const uint16_t D_SETTINGS = RGB565(255, 181, 71);
-static const uint16_t D_SETTINGS_TINT = RGB565(66, 48, 20);
-static const uint16_t D_RED_TINT = RGB565(74, 24, 32);
 
 // A key cap: a small rounded chip holding an icon or a word.
 static int16_t ui_draw_keycap(int16_t x, int16_t y, const char *icon, const char *word, uint16_t under) {
