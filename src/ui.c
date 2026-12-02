@@ -1030,6 +1030,9 @@ static const char *fw_update_status_text(const fw_update_status_t *status) {
         if (status->error == FW_UPDATE_ERR_ORDER) {
             return "TRANSFER INCOMPLETE";
         }
+        if (status->error == FW_UPDATE_ERR_BATTERY) {
+            return "BATTERY TOO LOW";
+        }
         return "UPDATE ERROR";
     }
     return "";

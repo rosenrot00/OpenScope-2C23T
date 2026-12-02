@@ -1,6 +1,7 @@
 #include "fw_update.h"
 
 #include "app_config.h"
+#include "board.h"
 #include "scope.h"
 #include "siggen.h"
 #include "hw.h"
@@ -18,6 +19,9 @@ enum {
     FW_MAX_SIZE = APP_FLASH_SIZE_BYTES,
     FW_APP_END = FW_APP_BASE + FW_MAX_SIZE,
     FW_MIN_SIZE = 8192u,
+    // Flashing takes about half a minute on HW4.0. Below this charge, and not
+    // charging, the install is refused: a brown-out mid-way needs the bootloader.
+    FW_APPLY_MIN_BATTERY_PCT = 20u,
 
     // One bit per staging page says "already erased", one bit per 512-byte
     // sector says "staged and read back". Tracking halfwords instead cost
@@ -506,6 +510,15 @@ void fw_update_clear(void) {
     ++fw_status.sequence;
 }
 
+// Waits for the bank 1 flash controller; 0 if it stayed busy. Always inlined,
+// because fw_ram_install runs from RAM and must not call into the flash it rewrites.
+static inline __attribute__((always_inline)) uint8_t fw_ram_flash_idle(volatile uint32_t *flash_sts) {
+    uint32_t timeout = 0x00FFFFFFu;
+    while ((*flash_sts & 1u) && --timeout) {
+    }
+    return timeout != 0u;
+}
+
 #if defined(__arm__)
 __attribute__((section(".data.ramfunc"), noinline, used))
 #endif
@@ -517,7 +530,7 @@ static void fw_ram_install(uint32_t src, uint32_t dst, uint32_t size) {
     volatile uint8_t *page = fw_page_buffer;
     uint32_t end;
     uint32_t page_size = 2048u;
-    uint32_t timeout;
+    uint32_t pages;
     uint32_t complete = 0;
 
     __asm__ volatile("cpsid i" ::: "memory");
@@ -540,9 +553,14 @@ static void fw_ram_install(uint32_t src, uint32_t dst, uint32_t size) {
         goto fail_now;
     }
 
-    for (uint32_t addr = dst; addr < end; addr += 2048u) {
+    pages = (end - dst) / page_size;
+    // Page 0 holds the vector table: erase it first, program it last. An install
+    // cut short leaves it blank, so the bootloader stays in IAP mode instead of
+    // starting half an application.
+    for (uint32_t n = 0; n <= pages; ++n) {
+        uint32_t addr = dst + (n % pages) * page_size;
         uint32_t page_off = addr - dst;
-        uint32_t page_bytes = size - page_off;
+        uint32_t page_bytes = n ? size - page_off : 0u;
         if (page_bytes > page_size) {
             page_bytes = page_size;
         }
@@ -551,39 +569,27 @@ static void fw_ram_install(uint32_t src, uint32_t dst, uint32_t size) {
             page[i] = i < page_bytes ? *(volatile uint8_t *)(uintptr_t)(src + page_off + i) : 0xFFu;
         }
 
-        timeout = 0x00FFFFFFu;
-        while ((*flash_sts & 1u) && --timeout) {
-        }
-        if (!timeout) {
+        if (!fw_ram_flash_idle(flash_sts)) {
             goto fail_now;
         }
         *flash_sts = (1u << 5) | (1u << 2) | (1u << 4);
         *flash_ctrl |= 1u << 1;
         *flash_addr = addr;
         *flash_ctrl |= 1u << 6;
-        timeout = 0x00FFFFFFu;
-        while ((*flash_sts & 1u) && --timeout) {
-        }
-        if (!timeout || (*flash_sts & ((1u << 2) | (1u << 4)))) {
+        if (!fw_ram_flash_idle(flash_sts) || (*flash_sts & ((1u << 2) | (1u << 4)))) {
             goto fail_now;
         }
         *flash_ctrl &= ~(1u << 1);
 
         for (uint32_t off = 0; off < write_bytes; off += 2u) {
             uint16_t value = (uint16_t)page[off] | ((uint16_t)page[off + 1u] << 8);
-            timeout = 0x00FFFFFFu;
-            while ((*flash_sts & 1u) && --timeout) {
-            }
-            if (!timeout) {
+            if (!fw_ram_flash_idle(flash_sts)) {
                 goto fail_now;
             }
             *flash_sts = (1u << 5) | (1u << 2) | (1u << 4);
             *flash_ctrl |= 1u;
             *(volatile uint16_t *)(uintptr_t)(addr + off) = value;
-            timeout = 0x00FFFFFFu;
-            while ((*flash_sts & 1u) && --timeout) {
-            }
-            if (!timeout || (*flash_sts & ((1u << 2) | (1u << 4)))) {
+            if (!fw_ram_flash_idle(flash_sts) || (*flash_sts & ((1u << 2) | (1u << 4)))) {
                 goto fail_now;
             }
             *flash_ctrl &= ~1u;
@@ -623,6 +629,9 @@ fail_now:
             : "r"(dst)
             : "r0", "r1", "memory");
     }
+    // Restart rather than hang powered on: with page 0 blank the bootloader
+    // shows its IAP drive; before any erase the old application still boots.
+    *(volatile uint32_t *)0xE000ED0Cu = 0x05FA0004u; // AIRCR: VECTKEY | SYSRESETREQ
     while (1) {
     }
 }
@@ -646,6 +655,10 @@ void fw_update_service(void) {
     }
     if (!vector_valid((const uint8_t *)FW_STAGE_BASE)) {
         fw_set_error(FW_UPDATE_ERR_VECTOR);
+        return;
+    }
+    if (battery_percent() < FW_APPLY_MIN_BATTERY_PCT && !battery_is_charging()) {
+        fw_set_error(FW_UPDATE_ERR_BATTERY);
         return;
     }
     fw_status.state = FW_UPDATE_STATE_APPLYING;

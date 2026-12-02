@@ -18,6 +18,8 @@ enum {
     FW_UPDATE_ERR_FLASH,
     // A staging sector or the firmware file was incomplete.
     FW_UPDATE_ERR_ORDER,
+    // Not charging and too little charge left to finish flashing safely.
+    FW_UPDATE_ERR_BATTERY,
 };
 
 typedef struct {
