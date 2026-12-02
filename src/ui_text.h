@@ -20,5 +20,11 @@ void format_u16_3(uint16_t value, char out[4]);
 uint8_t editor_dim_digits(const char *digits, uint8_t count);
 // A measured frequency with one decimal: "12.5kHz", "50.0Hz".
 void scope_format_frequency_reading(char out[12], float hz);
+// A set frequency with its unit and four significant digits, truncated:
+// "50 Hz", "1.000 kHz", "12.34 kHz", "2.000 MHz".
+void format_frequency_hz(char out[16], uint32_t hz);
+// The generator's settings in one line, "Square \xC2\xB7 3.3 V \xC2\xB7 50 %";
+// an empty wave name and a zero duty cycle are left out.
+void format_gen_summary(char out[32], const char *wave, uint8_t amp_tenths_v, uint8_t duty_percent);
 
 #endif

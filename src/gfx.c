@@ -17,7 +17,7 @@ uint16_t gfx_blend(uint16_t fg, uint16_t bg, uint8_t alpha16) {
 }
 
 // Minimal UTF-8: ASCII plus the two-byte sequences the fonts carry
-// (Ohm, micro, degree, Delta) and the three-byte em dash.
+// (Ohm, micro, degree, Delta), the middle dot and the three-byte em dash.
 static uint16_t utf8_next(const char **text) {
     const uint8_t *s = (const uint8_t *)*text;
     uint16_t cp = s[0];
@@ -58,10 +58,27 @@ static const lcd_glyph_t *find_glyph(const lcd_font_t *font, uint16_t cp) {
     return cp == '?' ? 0 : find_glyph(font, '?');
 }
 
+// The fonts carry no middle dot (U+00B7), used as a separator ("Sine \xC2\xB7
+// 3.3 V"). It is drawn as the full stop, raised to the middle of the "x".
+enum { CP_MIDDLE_DOT = 0x00B7u };
+
+static uint16_t drawn_codepoint(uint16_t cp) {
+    return cp == CP_MIDDLE_DOT ? (uint16_t)'.' : cp;
+}
+
+static int16_t middle_dot_lift(const lcd_font_t *font, const lcd_glyph_t *dot) {
+    const lcd_glyph_t *x = find_glyph(font, 'x');
+    if (!x || x->codepoint != 'x') {
+        return 0;
+    }
+    // From the centre of the x to the centre of the full stop, in pixels.
+    return (int16_t)((2 * dot->y_off + dot->h - 2 * x->y_off - x->h) / 2);
+}
+
 uint16_t gfx_text_width(const lcd_font_t *font, const char *text) {
     uint16_t w = 0;
     while (*text) {
-        const lcd_glyph_t *g = find_glyph(font, utf8_next(&text));
+        const lcd_glyph_t *g = find_glyph(font, drawn_codepoint(utf8_next(&text)));
         if (g) {
             w = (uint16_t)(w + g->advance);
         }
@@ -174,12 +191,14 @@ int16_t gfx_text(int16_t x, int16_t y, const lcd_font_t *font, const char *text,
         return (int16_t)(x + w);
     }
     while (*text) {
-        const lcd_glyph_t *g = find_glyph(font, utf8_next(&text));
+        uint16_t cp = utf8_next(&text);
+        const lcd_glyph_t *g = find_glyph(font, drawn_codepoint(cp));
         if (!g) {
             continue;
         }
         if (g->w) {
-            draw_glyph(x, y, font, g, fg, bg);
+            int16_t lift = cp == CP_MIDDLE_DOT ? middle_dot_lift(font, g) : 0;
+            draw_glyph(x, (int16_t)(y - lift), font, g, fg, bg);
         }
         x = (int16_t)(x + g->advance);
     }

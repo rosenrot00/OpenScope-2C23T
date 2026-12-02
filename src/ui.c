@@ -1351,6 +1351,7 @@ static const char *scope_vdiv_chip_label_for_channel(uint8_t idx) {
 
 static void draw_scope_scale_status(uint16_t y, uint16_t bg);
 static void draw_scope_status_scale(void);
+static int16_t ui_draw_keycap(int16_t x, int16_t y, const char *icon, const char *word, uint16_t under);
 
 static const char *scope_channel_enable_label(void) {
     return scope_ch_enabled[ui.active_ch == 2u ? 1u : 0u] ? "ON" : "OFF";
@@ -6905,12 +6906,19 @@ static void draw_gen_wave_preview(uint16_t x, uint16_t y, uint16_t w, uint16_t h
 }
 
 
-// Wave name and preview in one card.
+// The frequency large, waveform, amplitude and duty above it, and the
+// preview in one card. DC has no frequency: its name stays the large text.
 static void draw_gen_wave_card(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     uint8_t wave = ui.gen_wave < SIGGEN_WAVE_COUNT ? ui.gen_wave : SIGGEN_WAVE_SINE;
+    uint8_t dc = wave == SIGGEN_WAVE_DC;
+    char freq[16];
+    char summary[32];
+    format_frequency_hz(freq, ui.gen_freq_hz);
+    format_gen_summary(summary, dc ? "" : gen_wave_names[wave], gen_clamped_amp_tenths(),
+                       gen_wave_uses_duty() && wave != SIGGEN_WAVE_ARBITRARY ? gen_clamped_duty() : 0u);
     gfx_round_rect(x, y, w, h, 14, D_CARD, D_BG);
-    gfx_text((int16_t)(x + 12u), (int16_t)(y + 6u), &font_small, "WAVEFORM", D_MUTED, D_CARD);
-    gfx_text((int16_t)(x + 12u), (int16_t)(y + 17u), &font_large, gen_wave_names[wave], D_TEXT, D_CARD);
+    gfx_text((int16_t)(x + 12u), (int16_t)(y + 6u), &font_small, summary, D_MUTED, D_CARD);
+    gfx_text((int16_t)(x + 12u), (int16_t)(y + 17u), &font_large, dc ? gen_wave_names[wave] : freq, D_TEXT, D_CARD);
     draw_gen_wave_preview((uint16_t)(x + 8u), (uint16_t)(y + 54u), (uint16_t)(w - 16u), (uint16_t)(h - 62u), D_CARD);
 }
 
@@ -6927,6 +6935,9 @@ static void draw_gen_output_panel(uint16_t x, uint16_t y, uint16_t w, uint16_t h
     gfx_round_rect((uint16_t)(cx - 22u), (uint16_t)(cy - 22u), 44, 44, 22, on ? D_GREEN : D_TRACK, card);
     gfx_text((int16_t)(cx - 8u), (int16_t)(cy - 8u), &font_icons, ICON_START_MD, on ? D_BG : D_SUB, on ? D_GREEN : D_TRACK);
     gfx_text_center((int16_t)x, (int16_t)(cy + 28u), w, &font_large, on ? "On" : "Off", on ? D_TEXT : D_SUB, card);
+    // The key that switches the output, centred under On/Off (key cap: icon + 10 px).
+    ui_draw_keycap((int16_t)(cx - (gfx_text_width(&font_icons, ICON_PLAYPAUSE_SM) + 10u) / 2u), (int16_t)(y + h - 26u),
+                   ICON_PLAYPAUSE_SM, 0, card);
     (void)accent;
 }
 
@@ -9843,10 +9854,9 @@ static uint8_t gen_adjust_current_value(int8_t dir, uint8_t repeat) {
         return 2;
     }
 
-    uint8_t old_cycles = gen_preview_cycles();
     gen_adjust_frequency(dir);
     gen_apply();
-    return old_cycles == gen_preview_cycles() ? 1u : 2u;
+    return 2u; // the card shows the frequency, so it is redrawn with the row
 }
 
 static void adjust_current(int8_t dir, uint8_t repeat) {

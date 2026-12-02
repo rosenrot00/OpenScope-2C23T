@@ -125,3 +125,56 @@ void scope_format_frequency_reading(char out[12], float hz) {
     }
     out[n] = 0;
 }
+
+// Appends value as exactly count digits, with leading zeros.
+static void append_digits(char *dst, uint32_t value, uint8_t count, uint8_t max_len) {
+    char digits[11];
+    uint8_t i = count < sizeof(digits) - 1u ? count : (uint8_t)(sizeof(digits) - 1u);
+
+    digits[i] = 0;
+    while (i) {
+        digits[--i] = (char)('0' + value % 10u);
+        value /= 10u;
+    }
+    ui_text_append(dst, digits, max_len);
+}
+
+void format_frequency_hz(char out[16], uint32_t hz) {
+    enum { SIGNIFICANT_DIGITS = 4, OUT_LEN = 16 };
+    static const uint32_t unit_hz[] = {1u, 1000u, 1000000u};
+    static const char *const unit_text[] = {" Hz", " kHz", " MHz"};
+    static const uint32_t pow10[] = {1u, 10u, 100u, 1000u};
+    uint8_t u = hz >= 1000000u ? 2u : (hz >= 1000u ? 1u : 0u);
+
+    scope_format_u32(out, hz / unit_hz[u]);
+    if (u) {
+        // The whole part has one to three digits; the rest are decimals.
+        uint8_t decimals = (uint8_t)(SIGNIFICANT_DIGITS - scope_text_len(out));
+        ui_text_append(out, ".", OUT_LEN);
+        append_digits(out, (hz % unit_hz[u]) / (unit_hz[u] / pow10[decimals]), decimals, OUT_LEN);
+    }
+    ui_text_append(out, unit_text[u], OUT_LEN);
+}
+
+void format_gen_summary(char out[32], const char *wave, uint8_t amp_tenths_v, uint8_t duty_percent) {
+    enum { OUT_LEN = 32 };
+    static const char separator[] = " \xC2\xB7 ";
+    char number[11];
+
+    out[0] = 0;
+    if (wave[0]) {
+        ui_text_append(out, wave, OUT_LEN);
+        ui_text_append(out, separator, OUT_LEN);
+    }
+    scope_format_u32(number, amp_tenths_v / 10u);
+    ui_text_append(out, number, OUT_LEN);
+    ui_text_append(out, ".", OUT_LEN);
+    append_digits(out, amp_tenths_v % 10u, 1, OUT_LEN);
+    ui_text_append(out, " V", OUT_LEN);
+    if (duty_percent) {
+        ui_text_append(out, separator, OUT_LEN);
+        scope_format_u32(number, duty_percent);
+        ui_text_append(out, number, OUT_LEN);
+        ui_text_append(out, " %", OUT_LEN);
+    }
+}

@@ -150,6 +150,19 @@ static void shoot_scope_row_scenes(void) {
     ui.scope_trigger_menu = 0;
 }
 
+// The amplitude editor, then DC (no frequency, so its name stays large) and
+// the top of the range in MHz.
+static void shoot_gen_amp_dc_mhz(void) {
+    uint32_t freq_hz = ui.gen_freq_hz;
+    ui.gen_wave = SIGGEN_WAVE_SINE; ui.gen_param = GEN_PARAM_AMP; gen_freq_edit_pos = 0;
+    draw_generator_immersive(); save("gen-4");
+    ui.gen_wave = SIGGEN_WAVE_DC;
+    draw_generator_immersive(); save("gen-5-dc");
+    ui.gen_wave = SIGGEN_WAVE_SQUARE; ui.gen_freq_hz = 2000000u; gen_freq_sync_editor_unit();
+    draw_generator_immersive(); save("gen-6-mhz");
+    ui.gen_wave = SIGGEN_WAVE_SINE; ui.gen_freq_hz = freq_hz; gen_freq_sync_editor_unit();
+}
+
 int main(void) {
     host_display_begin_render();
     // ---- Multimeter: every state the reading card can be in ----
@@ -333,8 +346,7 @@ int main(void) {
     ui.gen_wave = SIGGEN_WAVE_TRIANGLE; ui.running = 1;
     ui.gen_param = GEN_PARAM_WAVE;
     draw_generator_immersive(); save("gen-3");
-    ui.gen_wave = SIGGEN_WAVE_SINE; ui.gen_param = GEN_PARAM_AMP; gen_freq_edit_pos = 0;
-    draw_generator_immersive(); save("gen-4");
+    shoot_gen_amp_dc_mhz();
     gen_sweep_menu_active = 1; gen_sweep_mode = 1; gen_sweep_row_selected = 2;
     ui_edit_digit_active = 1; ui_edit_digit_index = 1;
     draw_generator_immersive(); save("gen-sweep-menu");

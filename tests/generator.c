@@ -350,6 +350,17 @@ static void test_sweep_units(void) {
     siggen_shutdown();
 }
 
+// The card's large text is the frequency, so a frequency step must redraw
+// the card, not only the parameter row: 1000 -> 1001 Hz left "1.000 kHz".
+static void test_frequency_step_redraws_card(void) {
+    setup();
+    ui.gen_param = GEN_PARAM_FREQ;
+    gen_freq_edit_pos = 0;
+    assert(gen_adjust_current_value(1, 0) == 2);
+    assert(ui.gen_freq_hz != 1000u);
+    siggen_shutdown();
+}
+
 static void test_bode_units(void) {
     setup();
     ui.mode = UI_MODE_SCOPE;
@@ -798,6 +809,26 @@ static void test_remote_generator_control(void) {
     assert(!gen_running && !tuning_word);
 }
 
+// The card shows the set frequency large, with its unit and four
+// significant digits, and the other settings in one line above it.
+static void test_card_texts(void) {
+    char text[32];
+    static const struct { uint32_t hz; const char *shown; } freqs[] = {
+        {1u, "1 Hz"}, {50u, "50 Hz"}, {999u, "999 Hz"}, {1000u, "1.000 kHz"}, {12345u, "12.34 kHz"},
+        {250000u, "250.0 kHz"}, {999999u, "999.9 kHz"}, {1000000u, "1.000 MHz"}, {2000000u, "2.000 MHz"},
+    };
+    for (unsigned i = 0; i < sizeof(freqs) / sizeof(freqs[0]); ++i) {
+        format_frequency_hz(text, freqs[i].hz);
+        assert(!strcmp(text, freqs[i].shown));
+    }
+    format_gen_summary(text, "Sine", 33, 0);
+    assert(!strcmp(text, "Sine \xC2\xB7 3.3 V"));
+    format_gen_summary(text, "Sinker pulse", 5, 100);
+    assert(!strcmp(text, "Sinker pulse \xC2\xB7 0.5 V \xC2\xB7 100 %"));
+    format_gen_summary(text, "", 12, 0);
+    assert(!strcmp(text, "1.2 V"));
+}
+
 int main(void) {
     memset(output_buffer, 0xa5, sizeof(output_buffer));
     tuning_word = 1234;
@@ -814,11 +845,13 @@ int main(void) {
     test_bode_ownership();
     test_waveform_bounds();
     test_sweep_units();
+    test_frequency_step_redraws_card();
     test_bode_units();
     test_mode_menu_keys();
     test_settings_export();
     test_settings_factory_reset();
     test_editor_leading_zeros();
+    test_card_texts();
     test_full_render_clears_on_scene_change();
     test_remote_mode_change_repaints();
     test_remote_generator_control();

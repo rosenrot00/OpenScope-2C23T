@@ -150,10 +150,36 @@ static void test_collect(void) {
     assert(!memcmp(pixels, expected, sizeof(pixels)));
 }
 
+// Lowest pixel row that is not background, or -1.
+static int lowest_lit_row(void) {
+    for (int row = LCD_HEIGHT - 1; row >= 0; --row) {
+        for (unsigned col = 0; col < LCD_WIDTH; ++col) {
+            if (pixels[(unsigned)row * LCD_WIDTH + col] != 0x0841) return row;
+        }
+    }
+    return -1;
+}
+
+// The fonts have no middle dot: it is the full stop, as wide, but raised to
+// the middle of the x instead of sitting on the baseline.
+static void test_middle_dot(void) {
+    int stop_row;
+    int dot_row;
+    assert(gfx_text_width(&font_medium, "a\xC2\xB7" "b") == gfx_text_width(&font_medium, "a.b"));
+    clear();
+    gfx_text(10, 10, &font_medium, ".", 0xFFFF, 0x0841);
+    stop_row = lowest_lit_row();
+    clear();
+    gfx_text(10, 10, &font_medium, "\xC2\xB7", 0xFFFF, 0x0841);
+    dot_row = lowest_lit_row();
+    assert(dot_row > 10 && dot_row < stop_row);
+}
+
 int main(void) {
     test_round_rects();
     test_glyphs();
     test_collect();
+    test_middle_dot();
     puts("GFX: rounded rectangles, every font glyph, clipping and collect pass match reference pixels");
     return 0;
 }
