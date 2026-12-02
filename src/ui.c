@@ -9924,6 +9924,7 @@ static uint8_t gen_adjust_current_value(int8_t dir, uint8_t repeat) {
 static void adjust_current(int8_t dir, uint8_t repeat) {
     if (ui.mode == UI_MODE_DMM) {
         uint8_t group = dmm_mode_group(ui.dmm_mode, 0);
+        if (repeat) return; // see ui_handle_horizontal_key
         dmm_step_group(group < DMM_GROUP_COUNT ? group : DMM_GROUP_VOLTAGE, dir);
     } else if (ui.mode == UI_MODE_SCOPE) {
         (void)repeat;
@@ -10051,8 +10052,9 @@ static void ui_render_gen_adjust_result(uint8_t render) {
     }
 }
 
-static void ui_handle_horizontal_key(int8_t dir) {
+static void ui_handle_horizontal_key(int8_t dir, uint8_t repeat) {
     if (ui.mode == UI_MODE_DMM) {
+        if (repeat) return; // a held arrow must not race through the meter modes
         dmm_step_all_modes(dir);
         ui_render_local_change();
     } else if (ui.mode == UI_MODE_SCOPE) {
@@ -10778,11 +10780,11 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
     }
 
     if (events & KEY_RIGHT) {
-        ui_handle_horizontal_key(1);
+        ui_handle_horizontal_key(1, (events & KEY_REPEAT) != 0);
         return;
     }
     if (events & KEY_LEFT) {
-        ui_handle_horizontal_key(-1);
+        ui_handle_horizontal_key(-1, (events & KEY_REPEAT) != 0);
         return;
     }
     if (events & KEY_MOVE) {

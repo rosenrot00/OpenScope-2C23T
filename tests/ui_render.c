@@ -49,6 +49,12 @@ void siggen_configure(uint8_t enabled, uint8_t wave, uint32_t freq_hz, uint8_t d
 void siggen_shutdown(void) {}
 void delay_ms(uint32_t ms) { (void)ms; }
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) { (void)data; (void)len; }
+void usb_cdc_send_dmm(const char *mode, const char *val, const char *unit, uint8_t valid) {
+    (void)mode; (void)val; (void)unit; (void)valid;
+}
+uint8_t arb_scan_files(void) { return 0; }
+void scope_hw_arm(void) {}
+void siggen_set_arb_waveform(const uint8_t *samples, uint16_t count) { (void)samples; (void)count; }
 
 // Run the actual collect/render paths, but not the MMIO DMA flush.
 static void render(ui_render_job_t job) {
@@ -512,7 +518,21 @@ static void test_menu_back_to_same_tool_keeps_state(void) {
     assert(ui.dmm_mode == DMM_MODE_DIODE && dmm_hold_active);
 }
 
+// A held arrow repeats every 40-120 ms. In the meter that raced through the
+// modes and re-commanded the meter IC each time; only a real press may step.
+static void test_held_arrow_does_not_race_through_meter_modes(void) {
+    ui.mode = UI_MODE_DMM;
+    ui.overlay = UI_OVERLAY_NONE;
+    ui.dmm_mode = DMM_MODE_DCV;
+    ui_handle_horizontal_key(1, 1);
+    ui_handle_vertical_key(-1, 1);
+    assert(ui.dmm_mode == DMM_MODE_DCV);
+    ui_handle_horizontal_key(1, 0);
+    assert(ui.dmm_mode != DMM_MODE_DCV);
+}
+
 int main(void) {
+    test_held_arrow_does_not_race_through_meter_modes();
     test_menu_back_to_same_tool_keeps_state();
     test_low_current_bar();
     test_bar_ratios();
