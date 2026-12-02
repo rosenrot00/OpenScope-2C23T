@@ -11,7 +11,13 @@ enum {
     FW_APP_BASE = APP_BASE_ADDR,
     FW_STAGE_BASE = FW_STAGE_BASE_ADDR,
     FW_RAM_BASE = 0x20000000u,
-    FW_RAM_END = 0x20036078u,
+    // End of the AT32F403A's 224 KiB SRAM, not of this firmware's stack:
+    // stock 2.1.0 starts with SP 0x200360F0 and must stay installable.
+    FW_RAM_END = 0x20038000u,
+    // Every image for this slot (OpenScope 0x201, stock 0x19D) puts its reset
+    // handler right after the vector table. The other hardware target's slot
+    // starts 4 KiB away, so this window tells the two apart.
+    FW_RESET_WINDOW_BYTES = 0x1000u,
     FW_PAGE_SIZE = 2048u,
     FW_SECTOR_SIZE = 512u,
     FW_SECTORS_PER_PAGE = FW_PAGE_SIZE / FW_SECTOR_SIZE,
@@ -157,7 +163,7 @@ static uint8_t vector_valid(const uint8_t *data) {
         return 0;
     }
     pc &= ~1u;
-    return pc >= FW_APP_BASE && pc < FW_APP_END;
+    return pc >= FW_APP_BASE && pc < FW_APP_BASE + FW_RESET_WINDOW_BYTES;
 }
 
 static void fw_set_error(uint8_t error) {
@@ -422,6 +428,12 @@ void fw_update_usb_data(uint32_t lba, uint16_t sector_offset, const uint8_t *dat
         return;
     }
     offset = (lba - fw_stage_base_lba) * 512u + sector_offset;
+    // The file was announced before its data, so staging has already started
+    // and the check above was skipped: judge the vector table when it arrives.
+    if (offset == 0 && (len < 8u || !vector_valid(data))) {
+        fw_set_error(FW_UPDATE_ERR_VECTOR);
+        return;
+    }
     if (fw_expected_size) {
         if (offset >= fw_expected_size) {
             return;
