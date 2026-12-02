@@ -8639,10 +8639,11 @@ static uint8_t dmm_has_real_numeric_reading(void) {
     return dmm_reading_is_real() && dmm_has_reading() && dmm_value_is_numeric();
 }
 
+// HOLD leaves MIN/AVG/MAX alone: dmm_stats_update() pauses while held and
+// they carry on afterwards. Only a mode or REL change starts them afresh.
 static void dmm_toggle_hold(void) {
     if (dmm_hold_active) {
         dmm_hold_active = 0;
-        dmm_stats_reset();
         return;
     }
     if (!dmm_hold_supported() || !dmm_has_real_numeric_reading()) {
@@ -8653,7 +8654,6 @@ static void dmm_toggle_hold(void) {
     dmm_hold_range_decimals = dmm_text_decimals(dmm_value_text());
     ui_text_copy(dmm_hold_unit, dmm_display_unit(), sizeof(dmm_hold_unit));
     dmm_hold_active = 1;
-    dmm_stats_reset();
 }
 
 static void dmm_toggle_relative(void) {

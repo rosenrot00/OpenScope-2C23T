@@ -673,7 +673,32 @@ static void test_hold_keeps_relative_value(void) {
     assert(!strcmp(dmm_display_value(), "2.000"));
 }
 
+// HOLD freezes MIN/AVG/MAX with the reading instead of wiping them, and they
+// carry on afterwards; only a mode or REL change starts them afresh.
+static void test_hold_freezes_statistics(void) {
+    uint8_t frame[9];
+
+    setup(1);
+    dmm_stats_reset();
+    make_frame("1000", 2, 0, 0, 2, frame);
+    for (unsigned i = 0; i < 5u; ++i) {
+        (void)parse_frame(frame);
+        dmm_stats_update();
+    }
+    dmm_toggle_hold();
+    assert(dmm_hold_active && dmm_stats.valid && dmm_stats.run.count == 5u);
+    make_frame("2000", 2, 0, 0, 2, frame);
+    (void)parse_frame(frame);
+    dmm_stats_update();
+    assert(dmm_stats.run.count == 5u && dmm_stats.run.max == 1000);
+    dmm_toggle_hold();
+    assert(!dmm_hold_active && dmm_stats.valid && dmm_stats.run.count == 5u);
+    dmm_stats_update();
+    assert(dmm_stats.run.count == 6u && dmm_stats.run.max == 2000);
+}
+
 int main(void) {
+    test_hold_freezes_statistics();
     test_hold_keeps_relative_value();
     test_average_follows_readings();
     test_reading_goes_stale_without_frames();
