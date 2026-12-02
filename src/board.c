@@ -174,8 +174,8 @@ void board_init(void) {
     gpio_config_mask(GPIOD_BASE, 1u << 3, 0x8); // PD3 power key, input pull-up
     gpio_set(GPIOD_BASE, 1u << 3);
 
-    gpio_config_mask(GPIOD_BASE, 1u << 6, 0x1); // PD6 LCD reset
-    gpio_set(GPIOD_BASE, 1u << 6);
+    gpio_config_mask(GPIOD_BASE, LCD_RESET_PIN, 0x1); // PD6 LCD reset
+    gpio_set(GPIOD_BASE, LCD_RESET_PIN);
 }
 
 uint32_t board_cycle_counter_read(void) {

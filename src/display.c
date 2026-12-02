@@ -14,12 +14,10 @@
 #define LCD_MAX_DIRTY_RECTS 24u
 #define LCD_USE_FRAMEBUFFER 1u
 #define LCD_FSMC_READ_TIMING  0x02020424u
-#if !HW_TARGET_HW40
-// Stock 2.0.2 LCD init at 0x080183D4: address setup 2, data setup 2.
+// Address setup 2, data setup 2: stock 2.0.2 LCD init at 0x080183D4 and the
+// stock HW4.0 bootloader LCD init at 0x080044F0. The faster 0x0101 left some
+// HW4.0 panels white on a cold boot.
 #define LCD_FSMC_WRITE_TIMING 0x00000202u
-#else
-#define LCD_FSMC_WRITE_TIMING 0x00000101u
-#endif
 #define DMA_CH1_CLEAR_FLAGS 0x0000000Fu
 #define DMA_CH1_TC_FLAG     0x00000002u
 #define DMA_CH1_TE_FLAG     0x00000008u
@@ -152,9 +150,23 @@ static void lcd_data(uint16_t data) {
 void lcd_init(void) {
     fsmc_lcd_gpio_init();
 
+#if HW_TARGET_HW40
+    // On a cold boot nothing has reset the panel yet: the bootloader only
+    // initializes the LCD in IAP mode. Mirror its sequence at 0x08000BB4:
+    // PD6 low 1 ms, high, then 120 ms after sleep out. The bootloader waits
+    // only 10 ms after reset; the ST7789 needs 120 ms before sleep out when
+    // the panel was already awake (warm boot after an in-app update).
+    gpio_clear(GPIOD_BASE, LCD_RESET_PIN);
+    delay_ms(1);
+    gpio_set(GPIOD_BASE, LCD_RESET_PIN);
+    delay_ms(120);
+    lcd_cmd(0x11);
+    delay_ms(120);
+#else
     lcd_cmd(0x28);
     lcd_cmd(0x11);
     delay_ms(60);
+#endif
     lcd_cmd(0x36); lcd_data(0xA0);
     lcd_cmd(0x3A); lcd_data(0x05);
     lcd_cmd(0xB2); lcd_data(0x0C); lcd_data(0x0C); lcd_data(0x00); lcd_data(0x33); lcd_data(0x33);

@@ -28,6 +28,8 @@ enum {
     KEY_CH1_LONG = 1u << 22,
 };
 
+#define LCD_RESET_PIN (1u << 6) // PD6, active low
+
 void delay_ms(uint32_t ms);
 void gpio_config_mask(uint32_t base, uint16_t mask, uint8_t cfg);
 void load_counter_init(void);
