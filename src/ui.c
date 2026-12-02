@@ -20,6 +20,8 @@
 #include "ui_icons.h"
 #include "ui_palette.h"
 #include "ui_text.h"
+#include "ui_status.h"
+#include "scope_overlay.h"
 #include "arb_csv.h"
 
 #include <stdint.h>
@@ -756,9 +758,6 @@ static uint16_t scope_capture_window_start(void);
 static uint16_t scope_trigger_screen_sample_pos(void);
 static void scope_format_delta_time(char out[14]);
 static void scope_format_delta_level(char out[14]);
-static void scope_format_frequency_reading(char out[12], float hz);
-static void scope_text_copy(char *dst, const char *src, uint8_t max_len);
-static uint8_t scope_text_len(const char *text);
 static void scope_step_measure_param(int8_t dir);
 static void scope_toggle_measure_for_channel(uint8_t idx);
 static void scope_toggle_measure_visible(void);
@@ -804,25 +803,6 @@ static uint16_t mode_accent(void) {
         return C_GEN;
     }
     return C_DMM;
-}
-
-static void format_u8_2(uint8_t value, char out[3]) {
-    if (value > 99u) {
-        value = 99u;
-    }
-    out[0] = (char)('0' + value / 10u);
-    out[1] = (char)('0' + value % 10u);
-    out[2] = 0;
-}
-
-static void format_u16_3(uint16_t value, char out[4]) {
-    if (value > 999u) {
-        value = 999u;
-    }
-    out[0] = (char)('0' + value / 100u);
-    out[1] = (char)('0' + (value / 10u) % 10u);
-    out[2] = (char)('0' + value % 10u);
-    out[3] = 0;
 }
 
 static uint32_t gen_freq_unit_multiplier(uint8_t unit) {
@@ -1357,7 +1337,7 @@ static const char *scope_vdiv_menu_label(void) {
     const char *unit;
 
     scope_vdiv_display(ui.active_ch == 2u ? 1u : 0u, &value, &unit);
-    scope_text_copy(label, value, sizeof(label));
+    ui_text_copy(label, value, sizeof(label));
     ui_text_append(label, unit, sizeof(label));
     return label;
 }
@@ -1373,6 +1353,8 @@ static const char *scope_vdiv_chip_label_for_channel(uint8_t idx) {
 }
 
 static void draw_scope_scale_status(uint16_t y, uint16_t bg);
+static void draw_scope_status_scale(void);
+static int16_t ui_draw_keycap(int16_t x, int16_t y, const char *icon, const char *word, uint16_t under);
 
 static const char *scope_channel_enable_label(void) {
     return scope_ch_enabled[ui.active_ch == 2u ? 1u : 0u] ? "ON" : "OFF";
@@ -1493,7 +1475,6 @@ static void math_menu_step_selected(int8_t dir) {
 // ---------------------------------------------------------------------------
 
 static void scope_pretty_value(const char *in, char *out, uint8_t size);
-static uint8_t editor_dim_digits(const char *digits, uint8_t count);
 static uint16_t scope_tint(uint16_t color, uint16_t under);
 static uint16_t scope_pill_width(const char *label, const char *value);
 static void scope_draw_pill(int16_t x, uint16_t y, const char *label, const char *value,
@@ -3174,6 +3155,7 @@ static void draw_softkeys(void) {
     }
     if (ui.mode == UI_MODE_SCOPE) {
         lcd_rect(0, SCOPE_SOFTKEY_TOP, LCD_WIDTH, LCD_HEIGHT - SCOPE_SOFTKEY_TOP, D_BG);
+        draw_scope_status_scale();
         if (ui.scope_move_mode) {
             draw_scope_move_param_row(UI_PARAM_ROW_X, (uint16_t)(Y_SOFT + 4u));
         } else if (ui.scope_cursor_menu) {
@@ -3762,13 +3744,17 @@ static uint8_t ui_draw_status_battery(uint8_t pct_value, uint8_t charging) {
     return critical;
 }
 
+// Free span of the status bar between the title and the icons, kept by
+// ui_draw_status_bar for strips drawn into it afterwards.
+static int16_t status_free_left, status_free_right;
+
 static void ui_draw_status_bar(const char *title, uint16_t dot) {
     uint8_t pct_value = battery_percent();
     int16_t x;
 
     lcd_rect(0, 0, LCD_WIDTH, DMM_STATUS_H, D_BG);
     gfx_round_rect(8, 8, 6, 6, 3, dot, D_BG);
-    gfx_text(19, 5, &font_small, title, D_TEXT, D_BG);
+    status_free_left = gfx_text(19, 5, &font_small, title, D_TEXT, D_BG);
 
     {
         uint8_t charging = battery_charge_indicator_visible();
@@ -3784,9 +3770,9 @@ static void ui_draw_status_bar(const char *title, uint16_t dot) {
         x = (int16_t)(x - 16);
     }
     if (gen_running || gen_output_applied) {
-        int16_t left;
-        dmm_draw_pill(x, 4, "GEN", D_GEN, D_BG, D_BG, &left);
+        dmm_draw_pill(x, 4, "GEN", D_GEN, D_BG, D_BG, &x);
     }
+    status_free_right = x;
 }
 
 static void dmm_draw_status_bar(void) {
@@ -5072,28 +5058,6 @@ static uint32_t scope_vdiv_mv(void) {
     return scope_vdiv_mv_for_channel(ui.active_ch == 2u ? 1u : 0u);
 }
 
-static void scope_text_copy(char *dst, const char *src, uint8_t max_len) {
-    uint8_t i = 0;
-
-    if (!max_len) {
-        return;
-    }
-    while (i < (uint8_t)(max_len - 1u) && src[i]) {
-        dst[i] = src[i];
-        ++i;
-    }
-    dst[i] = 0;
-}
-
-static uint8_t scope_text_len(const char *text) {
-    uint8_t len = 0;
-
-    while (text[len]) {
-        ++len;
-    }
-    return len;
-}
-
 static void scope_format_delta_time(char out[14]) {
     uint8_t x0 = scope_cursor_x[0];
     uint8_t x1 = scope_cursor_x[1];
@@ -5109,7 +5073,7 @@ static void scope_format_delta_time(char out[14]) {
         uint32_t ns = (uint32_t)dx * SCOPE_X_DIVS * 10u * unit_ns / 255u;
         if (ns < 1000u) {
             scope_format_u32(number, ns);
-            scope_text_copy(&out[3], number, 7);
+            ui_text_copy(&out[3], number, 7);
             n = (uint8_t)(3u + scope_text_len(number));
             out[n++] = 'N';
             out[n++] = 'S';
@@ -5118,7 +5082,7 @@ static void scope_format_delta_time(char out[14]) {
         }
         uint32_t us_x10 = (ns + 50u) / 100u;
         scope_format_u32(number, us_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + us_x10 % 10u);
@@ -5128,7 +5092,7 @@ static void scope_format_delta_time(char out[14]) {
     } else if (unit_ns < 100000u) {
         uint32_t us_x10 = ((uint32_t)dx * SCOPE_X_DIVS * unit_ns + 1275u) / 2550u;
         scope_format_u32(number, us_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + us_x10 % 10u);
@@ -5138,7 +5102,7 @@ static void scope_format_delta_time(char out[14]) {
     } else if (unit_ns < 10000000u) {
         uint32_t ms_x10 = ((uint32_t)dx * SCOPE_X_DIVS * (unit_ns / 1000u) + 1275u) / 2550u;
         scope_format_u32(number, ms_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + ms_x10 % 10u);
@@ -5148,7 +5112,7 @@ static void scope_format_delta_time(char out[14]) {
     } else {
         uint32_t s_x10 = ((uint32_t)dx * SCOPE_X_DIVS * (unit_ns / 10000000u) + 127u) / 255u;
         scope_format_u32(number, s_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + s_x10 % 10u);
@@ -5170,7 +5134,7 @@ static void scope_format_delta_level(char out[14]) {
     out[2] = ' ';
     if (mv < 1000u) {
         scope_format_u32(number, mv);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = 'M';
         out[n++] = 'V';
@@ -5178,7 +5142,7 @@ static void scope_format_delta_level(char out[14]) {
     } else {
         uint32_t v_x10 = (mv + 50u) / 100u;
         scope_format_u32(number, v_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + v_x10 % 10u);
@@ -5193,14 +5157,14 @@ static void scope_format_mv(char out[10], uint32_t mv, const char *suffix) {
 
     if (mv < 1000u) {
         scope_format_u32(number, mv);
-        scope_text_copy(out, number, 6);
+        ui_text_copy(out, number, 6);
         n = scope_text_len(number);
         out[n++] = 'M';
         out[n++] = 'V';
     } else {
         uint32_t v_x10 = (mv + 50u) / 100u;
         scope_format_u32(number, v_x10 / 10u);
-        scope_text_copy(out, number, 6);
+        ui_text_copy(out, number, 6);
         n = scope_text_len(number);
         out[n++] = '.';
         out[n++] = (char)('0' + v_x10 % 10u);
@@ -5267,7 +5231,7 @@ static void scope_format_freq(char out[10]) {
 
     if (hz < 1000u) {
         scope_format_u32(number, hz);
-        scope_text_copy(out, number, 6);
+        ui_text_copy(out, number, 6);
         n = scope_text_len(number);
         out[n++] = 'H';
         out[n++] = 'Z';
@@ -5275,7 +5239,7 @@ static void scope_format_freq(char out[10]) {
     } else {
         uint32_t khz_x10 = (hz + 50u) / 100u;
         scope_format_u32(number, khz_x10 / 10u);
-        scope_text_copy(out, number, 6);
+        ui_text_copy(out, number, 6);
         n = scope_text_len(number);
         out[n++] = '.';
         out[n++] = (char)('0' + khz_x10 % 10u);
@@ -5468,42 +5432,14 @@ static float scope_filtered_freq_hz(uint8_t idx) {
     return sum / SCOPE_FREQ_AVG_COUNT;
 }
 
-static void scope_format_frequency_reading(char out[12], float hz) {
-    char number[11];
-    uint32_t value_x10;
-    const char *unit;
-    uint8_t n;
-
-    // Lower case k, and Hz with only the H capital: the case is the unit.
-    if (hz < 1000u) {
-        value_x10 = (uint32_t)(hz * 10.0f + 0.5f);
-        unit = "Hz";
-    } else if (hz < 1000000u) {
-        value_x10 = (uint32_t)(hz / 100.0f + 0.5f);
-        unit = "kHz";
-    } else {
-        value_x10 = (uint32_t)(hz / 100000.0f + 0.5f);
-        unit = "MHz";
-    }
-    scope_format_u32(number, value_x10 / 10u);
-    scope_text_copy(out, number, 8);
-    n = scope_text_len(number);
-    out[n++] = '.';
-    out[n++] = (char)('0' + value_x10 % 10u);
-    while (*unit && n < 11u) {
-        out[n++] = *unit++;
-    }
-    out[n] = 0;
-}
-
 void ui_scope_frequency_text(char out[12], uint8_t idx) {
     float hz = ui.mode == UI_MODE_SCOPE && scope_frame_valid && idx < 2 && scope_ch_enabled[idx]
                  ? scope_filtered_freq_hz(idx) : 0;
     if (hz <= 0) {
-        scope_text_copy(out, "--", 11);
+        ui_text_copy(out, "--", 11);
     } else if (hz < 0.1f) {
         scope_format_u32(out, (uint32_t)(hz * 1000.0f + 0.5f));
-        scope_text_copy(out + scope_text_len(out), "mHz", 4);
+        ui_text_copy(out + scope_text_len(out), "mHz", 4);
     } else {
         scope_format_frequency_reading(out, hz);
     }
@@ -5528,7 +5464,7 @@ static void scope_measure_value_for(char out[12], uint8_t idx, uint8_t measure) 
     if (scope_frame_valid && measure != SCOPE_MEASURE_FREQ &&
         ((measure != SCOPE_MEASURE_VMAX && (frame_min == 0u || frame_min == 255u)) ||
          (measure != SCOPE_MEASURE_VMIN && (frame_max == 255u || frame_max == 0u)))) {
-        scope_text_copy(out, "CLIP", 11);
+        ui_text_copy(out, "CLIP", 11);
         return;
     }
     span_raw = max_raw >= min_raw ? (uint8_t)(max_raw - min_raw) : 0u;
@@ -5625,9 +5561,34 @@ static void scope_channel_range_text(uint8_t idx, char out[16]) {
     const char *value;
     const char *unit;
     scope_vdiv_display(idx, &value, &unit);
-    scope_text_copy(raw, value, sizeof(raw));
+    ui_text_copy(raw, value, sizeof(raw));
     ui_text_append(raw, unit, sizeof(raw));
     scope_pretty_value(raw, out, 16);
+}
+
+static const char *scope_run_label(void) {
+    if (ui.running && ui.scope_trigger_mode == SCOPE_TRIGGER_FREE) return "FREE";
+    return ui.running ? (scope_slow_roll_active() ? "ROLL" : "RUN") : "HOLD";
+}
+
+// While a key row covers the scale bar, the status bar carries its values.
+static void draw_scope_status_scale(void) {
+    enum { TITLE_GAP_PX = 10, ICONS_GAP_PX = 4 };
+    char text[3][16];
+    ui_status_item_t items[4];
+    uint8_t n = 0;
+
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        if (scope_ch_enabled[ch]) {
+            scope_channel_range_text(ch, text[ch]);
+            items[n++] = (ui_status_item_t){text[ch], ch ? C_CH2 : C_CH1};
+        }
+    }
+    scope_pretty_value(scope_timebase_label(), text[2], sizeof(text[2]));
+    items[n++] = (ui_status_item_t){text[2], D_TEXT};
+    items[n++] = (ui_status_item_t){scope_run_label(), ui.running ? D_GREEN : D_AMBER};
+    ui_status_strip_draw((int16_t)(status_free_left + TITLE_GAP_PX), (int16_t)(status_free_right - ICONS_GAP_PX),
+                         items, n);
 }
 
 // Bottom bar: [CH1 20 mV]   [50 ns] [RUN]   [CH2 20 mV]
@@ -5635,8 +5596,7 @@ static void draw_scope_scale_status(uint16_t y, uint16_t bg) {
     char ch1[16];
     char ch2[16];
     char tb[16];
-    const char *run = ui.running ? (scope_slow_roll_active() ? "ROLL" : "RUN") : "HOLD";
-    if (ui.running && ui.scope_trigger_mode == SCOPE_TRIGGER_FREE) run = "FREE";
+    const char *run = scope_run_label();
     uint16_t run_color = ui.running ? D_GREEN : D_AMBER;
     uint16_t tb_w;
     uint16_t run_w;
@@ -5795,6 +5755,36 @@ static void draw_scope_measure_readout(uint16_t gx, uint16_t gy, uint16_t gw, ui
 
 static uint16_t scope_channel_color(uint8_t ch) {
     return ch == 2u ? C_CH2 : C_CH1;
+}
+
+static uint16_t scope_value_pill_w(uint8_t measure, const char *value) {
+    char pretty[16];
+    scope_pretty_value(value, pretty, sizeof(pretty));
+    return scope_pill_width(scope_measure_pretty_label(measure), pretty);
+}
+
+static uint16_t scope_measure_pill_w(uint8_t ch, uint8_t measure) {
+    char value[12];
+    scope_measure_value_for(value, ch, measure);
+    return scope_value_pill_w(measure, value);
+}
+
+// The box one channel's pills fill in draw_scope_measure_readout (called
+// with the plot inset by 6 px); empty while they are not shown.
+static scope_box_t scope_measure_box(uint8_t ch, uint16_t gx, uint16_t gw, uint16_t bottom) {
+    scope_box_t box = {0, 0, 0, 0};
+    uint8_t count = !SCOPE_UI_SAFE_STUB && scope_measure_visible && scope_frame_valid ? scope_measure_enabled_count(ch) : 0u;
+    uint16_t w = 0;
+
+    for (uint8_t m = 0; count && m < SCOPE_MEASURE_COUNT; ++m) {
+        if (scope_measure_enabled_for(ch, m) && scope_measure_pill_w(ch, m) > w) w = scope_measure_pill_w(ch, m);
+    }
+    if (!count) return box;
+    box.y0 = (int16_t)scope_measure_first_y(bottom, count);
+    box.y1 = (int16_t)(box.y0 + (count - 1u) * SCOPE_MEASURE_ROW_H + SCOPE_PILL_H);
+    box.x0 = (int16_t)(ch ? gx + gw - 6u - w : gx + 6u);
+    box.x1 = (int16_t)(box.x0 + w);
+    return box;
 }
 
 static int16_t scope_channel_center(int16_t base, uint8_t ch2) {
@@ -6010,23 +6000,27 @@ static void draw_scope_trigger_line(uint16_t gx, uint16_t gy, uint16_t gw, uint1
     center = scope_channel_center(scope_channel_base_center_for(src), src);
     y = scope_scaled_sample_y(src, ui.scope_trigger_level, center, (int16_t)gh,
                               (int16_t)(gy + 1u), (int16_t)(gy + gh - 2u));
+    // The dashes stop short of the measurement pills, and the tag moves off them.
+    scope_box_t pills[2] = {scope_measure_box(0, gx, gw, (uint16_t)(gy + gh)), scope_measure_box(1, gx, gw, (uint16_t)(gy + gh))};
     for (uint16_t x = (uint16_t)(gx + 1u); x < (uint16_t)(gx + gw - 1u); x = (uint16_t)(x + 8u)) {
-        lcd_rect(x, (uint16_t)y, 5, 1, color);
+        scope_box_t dash = {(int16_t)(x - SCOPE_OVERLAY_GAP_PX), y, (int16_t)(x + 5u + SCOPE_OVERLAY_GAP_PX), (int16_t)(y + 1)};
+        if (!scope_box_overlaps(dash, pills[0]) && !scope_box_overlaps(dash, pills[1])) lcd_rect(x, (uint16_t)y, 5, 1, color);
     }
     {
         char pretty[16];
         const char *icon = ui.scope_trigger_edge ? ICON_EDGE_FALL_SM : ICON_EDGE_RISE_SM;
         uint16_t fill = scope_tint(color, bg);
-        uint16_t w;
-        int16_t px;
+        scope_box_t plot = {(int16_t)gx, (int16_t)gy, (int16_t)(gx + gw), (int16_t)(gy + gh)};
+        scope_box_t tag;
         int16_t py = (int16_t)(y > (int16_t)(gy + 18u) ? y - 16 : y + 3);
 
         scope_pretty_value(level, pretty, sizeof(pretty));
-        w = (uint16_t)(gfx_text_width(&font_small, pretty) + 11u + 4u + 12u);
-        px = (int16_t)(gx + gw - 6u - w);
-        gfx_round_rect((uint16_t)px, (uint16_t)py, w, 14, 7, fill, bg);
-        gfx_text((int16_t)(px + 6), (int16_t)(py + 2), &font_icons, icon, color, fill);
-        gfx_text((int16_t)(px + 21), (int16_t)(py + 1), &font_small, pretty, color, fill);
+        tag = (scope_box_t){(int16_t)(gx + gw - 6u - (gfx_text_width(&font_small, pretty) + 11u + 4u + 12u)), py,
+                            (int16_t)(gx + gw - 6u), (int16_t)(py + 14)};
+        tag = scope_trigger_tag_place(tag, pills, plot);
+        gfx_round_rect((uint16_t)tag.x0, (uint16_t)tag.y0, (uint16_t)(tag.x1 - tag.x0), 14, 7, fill, bg);
+        gfx_text((int16_t)(tag.x0 + 6), (int16_t)(tag.y0 + 2), &font_icons, icon, color, fill);
+        gfx_text((int16_t)(tag.x0 + 21), (int16_t)(tag.y0 + 1), &font_small, pretty, color, fill);
     }
 }
 
@@ -6350,6 +6344,28 @@ static int roll_x(int i) {
     return PLOT_X + 1 + i * (PLOT_W - 3) / (SCOPE_SLOW_ROLL_MAX_POINTS - 1);
 }
 
+// Measurement pills whose value changed join the damage. The trigger tag and the
+// gaps in its dashes follow the pill widths, so a width change redraws everything.
+static void roll_include_changed_measurements(void) {
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        unsigned rows = scope_measure_enabled_count(ch);
+        if (!rows) continue;
+        int y = scope_measure_first_y(PLOT_Y + PLOT_H, rows);
+        for (uint8_t m = 0; m < SCOPE_MEASURE_COUNT; ++m) {
+            if (!scope_measure_enabled_for(ch, m)) continue;
+            char value[12];
+            scope_measure_value_for(value, ch, m);
+            if (!ui_text_equal(value, roll_painted.value[ch][m])) {
+                if (scope_value_pill_w(m, value) != scope_value_pill_w(m, roll_painted.value[ch][m])) roll_partial = 0;
+                ui_text_copy(roll_painted.value[ch][m], value, sizeof(value));
+                roll_include(ch ? LCD_WIDTH / 2 : PLOT_X, y,
+                             ch ? PLOT_X + PLOT_W - 1 : LCD_WIDTH / 2, y + SCOPE_PILL_H - 1);
+            }
+            y += SCOPE_MEASURE_ROW_H;
+        }
+    }
+}
+
 static void roll_prepare_damage(void) {
     uint16_t count = scope_slow_roll_count;
     int offset = scope_roll_display_offset;
@@ -6395,22 +6411,7 @@ static void roll_prepare_damage(void) {
         }
     }
     if (scope_measure_visible) {
-        for (uint8_t ch = 0; ch < 2; ++ch) {
-            unsigned rows = scope_measure_enabled_count(ch);
-            if (!rows) continue;
-            int y = scope_measure_first_y(PLOT_Y + PLOT_H, rows);
-            for (uint8_t m = 0; m < SCOPE_MEASURE_COUNT; ++m) {
-                if (!scope_measure_enabled_for(ch, m)) continue;
-                char value[12];
-                scope_measure_value_for(value, ch, m);
-                if (!ui_text_equal(value, roll_painted.value[ch][m])) {
-                    ui_text_copy(roll_painted.value[ch][m], value, sizeof(value));
-                    roll_include(ch ? LCD_WIDTH / 2 : PLOT_X, y,
-                                 ch ? PLOT_X + PLOT_W - 1 : LCD_WIDTH / 2, y + SCOPE_PILL_H - 1);
-                }
-                y += SCOPE_MEASURE_ROW_H;
-            }
-        }
+        roll_include_changed_measurements();
     }
     roll_painted.valid = 1;
     roll_painted.timebase = ui.scope_timebase;
@@ -6919,12 +6920,19 @@ static void draw_gen_wave_preview(uint16_t x, uint16_t y, uint16_t w, uint16_t h
 }
 
 
-// Wave name and preview in one card.
+// The frequency large, waveform, amplitude and duty above it, and the
+// preview in one card. DC has no frequency: its name stays the large text.
 static void draw_gen_wave_card(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     uint8_t wave = ui.gen_wave < SIGGEN_WAVE_COUNT ? ui.gen_wave : SIGGEN_WAVE_SINE;
+    uint8_t dc = wave == SIGGEN_WAVE_DC;
+    char freq[16];
+    char summary[32];
+    format_frequency_hz(freq, ui.gen_freq_hz);
+    format_gen_summary(summary, dc ? "" : gen_wave_names[wave], gen_clamped_amp_tenths(),
+                       gen_wave_uses_duty() && wave != SIGGEN_WAVE_ARBITRARY ? gen_clamped_duty() : 0u);
     gfx_round_rect(x, y, w, h, 14, D_CARD, D_BG);
-    gfx_text((int16_t)(x + 12u), (int16_t)(y + 6u), &font_small, "WAVEFORM", D_MUTED, D_CARD);
-    gfx_text((int16_t)(x + 12u), (int16_t)(y + 17u), &font_large, gen_wave_names[wave], D_TEXT, D_CARD);
+    gfx_text((int16_t)(x + 12u), (int16_t)(y + 6u), &font_small, summary, D_MUTED, D_CARD);
+    gfx_text((int16_t)(x + 12u), (int16_t)(y + 17u), &font_large, dc ? gen_wave_names[wave] : freq, D_TEXT, D_CARD);
     draw_gen_wave_preview((uint16_t)(x + 8u), (uint16_t)(y + 54u), (uint16_t)(w - 16u), (uint16_t)(h - 62u), D_CARD);
 }
 
@@ -6941,22 +6949,10 @@ static void draw_gen_output_panel(uint16_t x, uint16_t y, uint16_t w, uint16_t h
     gfx_round_rect((uint16_t)(cx - 22u), (uint16_t)(cy - 22u), 44, 44, 22, on ? D_GREEN : D_TRACK, card);
     gfx_text((int16_t)(cx - 8u), (int16_t)(cy - 8u), &font_icons, ICON_START_MD, on ? D_BG : D_SUB, on ? D_GREEN : D_TRACK);
     gfx_text_center((int16_t)x, (int16_t)(cy + 28u), w, &font_large, on ? "On" : "Off", on ? D_TEXT : D_SUB, card);
+    // The key that switches the output, centred under On/Off (key cap: icon + 10 px).
+    ui_draw_keycap((int16_t)(cx - (gfx_text_width(&font_icons, ICON_PLAYPAUSE_SM) + 10u) / 2u), (int16_t)(y + h - 26u),
+                   ICON_PLAYPAUSE_SM, 0, card);
     (void)accent;
-}
-
-// How many leading digits are zeros that carry nothing. The last place is
-// never counted, so a value of zero still shows one solid 0 rather than
-// fading away altogether.
-static uint8_t editor_dim_digits(const char *digits, uint8_t count) {
-    uint8_t dim = 0;
-
-    if (!digits || count < 2u) {
-        return 0;
-    }
-    while (dim < (uint8_t)(count - 1u) && digits[dim] == '0') {
-        ++dim;
-    }
-    return dim;
 }
 
 // Digit-by-digit editors: fixed-width digits; the place being edited sits
@@ -9872,10 +9868,9 @@ static uint8_t gen_adjust_current_value(int8_t dir, uint8_t repeat) {
         return 2;
     }
 
-    uint8_t old_cycles = gen_preview_cycles();
     gen_adjust_frequency(dir);
     gen_apply();
-    return old_cycles == gen_preview_cycles() ? 1u : 2u;
+    return 2u; // the card shows the frequency, so it is redrawn with the row
 }
 
 static void adjust_current(int8_t dir, uint8_t repeat) {

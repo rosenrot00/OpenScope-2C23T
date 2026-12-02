@@ -473,6 +473,60 @@ static void test_roll_damage(void) {
     assert(roll_damage.x0 == roll_x(0) && roll_damage.x1 == roll_x(1));
 }
 
+// Slow roll repaints only a damage rectangle. Since the trigger tag moves off
+// the measurement pills, its place depends on the pill widths: when a value
+// changes width (here CH2 goes to CLIP), the tag moves and the partial frame
+// must still equal a full one.
+static void test_roll_trigger_tag_follows_pills(void) {
+    enum { FLAT_RAW = 10, POINTS = 168, TIMEBASE_ROLL = 21 };
+
+    current_render_job = UI_RENDER_SCOPE_FRAME;
+    ui.mode = UI_MODE_SCOPE; ui.overlay = UI_OVERLAY_NONE;
+    ui.chrome_visible = ui.softkeys_ms = 0;
+    scope_clear_menus();
+    ui.scope_display = SCOPE_DISPLAY_YT;
+    ui.scope_timebase = TIMEBASE_ROLL; // 500 ms/div, slow roll
+    scope_ch_enabled[0] = scope_ch_enabled[1] = ui.running = scope_frame_valid = 1;
+    scope_ch_pos[0] = scope_ch_pos[1] = 0;
+    scope_hide_traces = scope_math_mode = scope_fft_src = 0;
+    ui.scope_cursor_mode = 0;
+    // Three pill rows per channel, so the trigger line lies in the pill band.
+    scope_measure_visible = 1;
+    scope_measure_mask[0] = scope_measure_mask[1] =
+        (uint8_t)(scope_measure_bit(SCOPE_MEASURE_VPP) | scope_measure_bit(SCOPE_MEASURE_VMAX) |
+                  scope_measure_bit(SCOPE_MEASURE_VMIN));
+    scope_measure_hist_ready = 0; // values come straight from scope_min_raw/scope_max_raw
+    ui.scope_trigger_mode = SCOPE_TRIGGER_AUTO;
+    ui.scope_trigger_source = 1; // CH1
+    ui.scope_trigger_level = SCOPE_TRIGGER_RAW_MIN; // lowest line: the tag hits the CH2 pills
+    scope_min_raw[0] = 100; scope_max_raw[0] = 120;
+    scope_min_raw[1] = 100; scope_max_raw[1] = 120;
+    scope_slow_roll_count = scope_slow_roll_seq = 0;
+    scope_roll_display_offset = 0;
+    roll_painted.valid = 0;
+    for (unsigned i = 0; i < POINTS; ++i) {
+        append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
+    }
+    check_roll_pixels(0); // first frame paints everything
+    append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
+    check_roll_pixels(1); // nothing but the new tail changes
+
+    scope_max_raw[1] = 255; // CH2 Vpp and Vmax become "CLIP": the pills get narrower
+    append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
+    ui_render_job(UI_RENDER_SCOPE_FRAME); // partial, or full if the fix falls back to one
+    memcpy(previous_frame, frame_buffer, sizeof(previous_frame));
+    lcd_render(ui_render_dispatch, 0); // reference: everything redrawn
+    for (unsigned i = 0; i < LCD_WIDTH * LCD_HEIGHT; ++i) {
+        if (previous_frame[i] != frame_buffer[i]) {
+            fprintf(stderr, "Roll trigger tag stale at %u,%u: %x != %x\n",
+                    i % LCD_WIDTH, i / LCD_WIDTH, previous_frame[i], frame_buffer[i]);
+            break;
+        }
+    }
+    assert(!memcmp(previous_frame, frame_buffer, sizeof(previous_frame)));
+    scope_max_raw[1] = 120;
+}
+
 static void assert_measure_pill_rows(unsigned ch, unsigned top) {
     uint16_t fill = scope_tint(ch ? C_CH2 : C_CH1, D_PLOT);
     for (unsigned y = top; y < top + 17; ++y) {
@@ -531,6 +585,46 @@ static void test_held_arrow_does_not_race_through_meter_modes(void) {
     assert(ui.dmm_mode != DMM_MODE_DCV);
 }
 
+// Pixels of one colour in the status bar, and the rightmost column holding one.
+static unsigned status_bar_pixels(uint16_t color, int16_t *rightmost) {
+    unsigned count = 0;
+    *rightmost = -1;
+    for (uint16_t y = 0; y < DMM_STATUS_H; ++y) {
+        for (uint16_t x = 0; x < LCD_WIDTH; ++x) {
+            if (frame_buffer[(uint32_t)y * LCD_WIDTH + x] != color) continue;
+            ++count;
+            if ((int16_t)x > *rightmost) *rightmost = (int16_t)x;
+        }
+    }
+    return count;
+}
+
+// A key row covers the scale bar, so the status bar carries V/div, timebase
+// and RUN meanwhile, dropping values from the right before the icons.
+static void test_scope_status_scale(void) {
+    static const uint16_t widths[] = {33, 33, 29, 22};
+    int16_t right;
+    assert(ui_status_fit_count(widths, 4, 6, 200) == 4);
+    assert(ui_status_fit_count(widths, 4, 6, 107) == 3);
+    assert(ui_status_fit_count(widths, 4, 6, 106) == 2);
+    assert(ui_status_fit_count(widths, 4, 6, 32) == 0);
+
+    ui.mode = UI_MODE_SCOPE;
+    ui.overlay = UI_OVERLAY_NONE;
+    ui.chrome_visible = ui.softkeys_ms = 0;
+    scope_clear_menus();
+    scope_ch_enabled[0] = scope_ch_enabled[1] = 1;
+    test_usb = test_charging = gen_running = 1;
+    render(UI_RENDER_MODE_CONTENT);
+    assert(!status_bar_pixels(C_CH1, &right) && !status_bar_pixels(C_CH2, &right));
+    ui.scope_trigger_menu = 1;
+    render(UI_RENDER_MODE_CONTENT);
+    assert(status_bar_pixels(C_CH1, &right) && right < status_free_right);
+    assert(status_bar_pixels(C_CH2, &right) && right < status_free_right);
+    ui.scope_trigger_menu = 0;
+    test_usb = test_charging = gen_running = 0;
+}
+
 int main(void) {
     test_held_arrow_does_not_race_through_meter_modes();
     test_menu_back_to_same_tool_keeps_state();
@@ -546,7 +640,9 @@ int main(void) {
     test_scope_trace_columns();
     test_dense_trace();
     test_roll_damage();
+    test_roll_trigger_tag_follows_pills();
     test_scope_measure_softkey_layout();
+    test_scope_status_scale();
     printf("UI rendering: bars, headers, trigger, roll pixel equivalence and dirty coverage passed (HW4=%d)\n", HW_TARGET_HW40);
     return 0;
 }
