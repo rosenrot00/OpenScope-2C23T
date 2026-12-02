@@ -200,7 +200,9 @@ release asset can be copied exactly as it was downloaded. A bootloader backup
 to be at least 8 KiB and no larger than the application slot.
 
 Nothing is written to the application slot until the entire staged image has
-been verified. If staging fails, the file is deleted, the running firmware is
+been verified. The installer erases the vector page first and restores the
+initial stack pointer only after reading back the rest of the application.
+Until that last write, the bootloader sees no valid stack pointer. If staging fails, the file is deleted, the running firmware is
 unchanged, and the update dialog briefly shows the reason. Do not turn off the
 device while it is flashing the application.
 
@@ -210,6 +212,7 @@ device while it is flashing the application.
 | `NOT A FIRMWARE FILE` | The reset vector does not point into the application slot. |
 | `FLASH WRITE FAILED` | The flash operation failed or the staged bytes did not match the file. |
 | `TRANSFER INCOMPLETE` | The complete firmware file could not be staged. |
+| `BATTERY TOO LOW` | Below 20 % and not charging; connect USB power and copy the file again. |
 
 The running firmware and update status can also be read over the USB serial
 port. A staging error stays available until the next update attempt or restart:
@@ -220,7 +223,8 @@ UPD?  ->  $UPD,<state>,<error>,<bytes staged>,<expected size>
 ```
 
 `<state>` is 0 idle, 1 staging, 2 ready, 3 error, 4 applying; `<error>` is 0
-none, 1 too large, 2 bad vectors, 3 flash write failed, 4 transfer incomplete.
+none, 1 too large, 2 bad vectors, 3 flash write failed, 4 transfer incomplete,
+5 battery too low.
 This is the only way to confirm which firmware is running on a device whose
 keypad cannot be reached.
 

@@ -533,6 +533,13 @@ static void test_ram_budget(void) {
 }
 
 int main(void) {
+    uint8_t seen[PAGE_SIZE / 2u] = {0};
+    for (uint32_t pos = 0; pos < PAGE_SIZE; pos += 2u) {
+        uint32_t off = install_halfword_offset(pos, PAGE_SIZE, 1);
+        assert(off < PAGE_SIZE && !(off & 1u) && !seen[off / 2u]++);
+        assert((off == 2u) == (pos == PAGE_SIZE - 2u));
+        assert(install_halfword_offset(pos, PAGE_SIZE, 0) == pos);
+    }
     test_ram_budget();
     test_full_image();
     test_odd_tail();
