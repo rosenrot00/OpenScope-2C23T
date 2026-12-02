@@ -166,7 +166,6 @@ static uint8_t raw_write_dirty;
 static uint8_t raw_write_failed;
 static uint8_t raw_update_scan_pending;
 static uint8_t raw_update_streaming;
-static uint32_t raw_update_dir_byte_addr;
 static uint32_t raw_screenshot_clusters[SCREENSHOT_CLUSTER_COUNT];
 
 static uint32_t cdc_pause_usb_irq(void);
@@ -202,7 +201,10 @@ typedef struct {
     uint32_t first_cluster;
     uint32_t size;
     uint32_t dir_byte_addr;
+    uint8_t short_name[11];
 } raw_fat_file_t;
+
+static raw_fat_file_t staged_file;
 
 static void buf_zero(uint8_t *dst, uint16_t len) {
     while (len--) {
@@ -462,6 +464,10 @@ static uint8_t ascii_upper(uint8_t c) {
     return c;
 }
 
+static uint16_t le16_at(const uint8_t *p) {
+    return (uint16_t)(p[0] | (uint16_t)p[1] << 8);
+}
+
 static uint32_t le32_at(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -698,6 +704,11 @@ static uint8_t raw_fat_entry_has_f2c23t_lfn(const uint8_t *entry) {
     return lfn_entry_has_f2c23t(entry, &matched);
 }
 
+static uint32_t raw_fat_entry_cluster(const raw_fat_volume_t *fat, const uint8_t *entry) {
+    uint32_t high = fat->type == FAT_TYPE_32 ? le16_at(entry + 20) & 0x0FFFu : 0u;
+    return (high << 16) | le16_at(entry + 26);
+}
+
 static uint8_t raw_fat_scan_dir_sector(const raw_fat_volume_t *fat,
                                        uint32_t dir_lba,
                                        raw_fat_file_t *file,
@@ -740,16 +751,14 @@ static uint8_t raw_fat_scan_dir_sector(const raw_fat_volume_t *fat,
             *lfn_has_name = 0;
             continue;
         }
-        cluster = (uint32_t)entry[26] | ((uint32_t)entry[27] << 8);
-        if (fat->type == FAT_TYPE_32) {
-            cluster |= ((uint32_t)entry[20] | ((uint32_t)entry[21] << 8)) << 16;
-        }
+        cluster = raw_fat_entry_cluster(fat, entry);
         if (cluster < 2u) {
             *lfn_has_name = 0;
             continue;
         }
         file->first_cluster = cluster;
         file->size = size;
+        buf_copy(file->short_name, entry, sizeof(file->short_name));
         file->dir_byte_addr = dir_lba * (uint32_t)fat->bytes_per_sector + off;
         return 1;
     }
@@ -1618,41 +1627,109 @@ done:
     return result;
 }
 
-static void raw_fat_delete_update_file(uint32_t byte_addr) {
-    uint32_t sector_addr = byte_addr & ~(uint32_t)(MSC_SECTOR_SIZE - 1u);
-    uint16_t off = (uint16_t)(byte_addr - sector_addr);
+// Frees a chain in batches that fit the shared cluster list. Each batch's
+// successor is read before the batch is freed; the guard stops on loops.
+static uint8_t raw_fat_release_chain(const raw_fat_volume_t *fat, uint32_t cluster) {
+    uint32_t last = raw_fat_cluster_count(fat) + 1u;
+    uint32_t guard = 0;
+    uint16_t count = 0;
 
-    if (!byte_addr) {
+    while (cluster >= 2u && !raw_fat_cluster_is_eoc(fat, cluster)) {
+        if (cluster > last || ++guard > last) {
+            return 0;
+        }
+        raw_screenshot_clusters[count++] = cluster;
+        if (!raw_fat_next_cluster(fat, cluster, &cluster)) {
+            return 0;
+        }
+        if (count == SCREENSHOT_CLUSTER_COUNT && !raw_fat_write_cluster_range(fat, 0, count, 1)) {
+            return 0;
+        }
+        count %= SCREENSHOT_CLUSTER_COUNT;
+    }
+    return !count || raw_fat_write_cluster_range(fat, 0, count, 1);
+}
+
+// Marks the short entry at addr and its LFN entries in front of it deleted (ordinals 1, 2, ...
+// up to 0x40, 20 at most, same checksum), within the directory region; writes changed sectors only.
+static uint8_t raw_fat_mark_deleted(const raw_fat_volume_t *fat, uint32_t addr, uint8_t checksum) {
+    uint32_t bps = fat->bytes_per_sector;
+    uint32_t span = bps * fat->sectors_per_cluster;
+    uint32_t floor = fat->type == FAT_TYPE_32 ?
+        fat->data_lba * bps + (addr - fat->data_lba * bps) / span * span : fat->root_lba * bps;
+    uint32_t loaded = UINT32_MAX;
+    uint8_t done = 0, dirty = 0;
+
+    for (uint8_t ordinal = 0; !done; ++ordinal, addr -= 32u) {
+        uint32_t base = addr & ~(uint32_t)(MSC_SECTOR_SIZE - 1u);
+        if (base != loaded) {
+            if ((loaded != UINT32_MAX && !w25q_write_sector(loaded, raw_write_sector)) ||
+                !w25q_read(base, raw_write_sector, MSC_SECTOR_SIZE)) {
+                return 0;
+            }
+            loaded = base;
+            dirty = 0;
+        }
+        uint8_t *entry = &raw_write_sector[addr - base];
+        if (ordinal && (entry[11] != 0x0Fu || entry[13] != checksum ||
+                        (entry[0] & 0xBFu) != ordinal)) {
+            break;
+        }
+        done = (ordinal && (entry[0] & 0x40u)) || ordinal == 20u || addr < floor + 32u;
+        entry[0] = 0xE5u;
+        dirty = 1;
+    }
+    return !dirty || w25q_write_sector(loaded, raw_write_sector);
+}
+
+// Deleting only the short entry leaked the image's clusters and LFN entries on every update.
+// The entry (still a .BIN?) is marked deleted before its chain is freed, so a failure leaves
+// lost clusters at worst, never an entry pointing at free space.
+static void raw_fat_delete_update_file(const raw_fat_file_t *file) {
+    raw_fat_volume_t fat;
+    uint8_t entry[32];
+    uint8_t checksum = 0;
+
+    if (!file->dir_byte_addr || !raw_write_flush() || !raw_fat_mount(&fat) ||
+        !w25q_read(file->dir_byte_addr, entry, sizeof(entry)) || (entry[11] & 0x18u) ||
+        !buf_equal(entry, file->short_name, sizeof(file->short_name)) ||
+        raw_fat_entry_cluster(&fat, entry) != file->first_cluster || le32_at(entry + 28) != file->size) {
         return;
     }
-    (void)raw_write_flush();
-    if (!w25q_read(sector_addr, raw_write_sector, MSC_SECTOR_SIZE)) {
-        return;
+    for (uint8_t i = 0; i < 11u; ++i) {
+        checksum = (uint8_t)(((checksum & 1u) << 7) + (checksum >> 1) + entry[i]);
     }
-    raw_write_sector[off] = 0xE5u;
-    (void)w25q_write_sector(sector_addr, raw_write_sector);
+    if (raw_fat_mark_deleted(&fat, file->dir_byte_addr, checksum)) {
+        // Never follow a damaged tail into space not accounted for by this file.
+        uint32_t cluster = file->first_cluster, last = raw_fat_cluster_count(&fat) + 1u;
+        uint32_t count = 1u + (file->size - 1u) / (fat.bytes_per_sector * fat.sectors_per_cluster);
+        if (count < last) {
+            while (count && cluster >= 2u && cluster <= last &&
+                   raw_fat_next_cluster(&fat, cluster, &cluster)) --count;
+            if (!count && raw_fat_cluster_is_eoc(&fat, cluster)) {
+                (void)raw_fat_release_chain(&fat, file->first_cluster);
+            }
+        }
+    }
     raw_write_loaded = 0;
     raw_write_dirty = 0;
 }
 
 static void raw_fat_scan_and_stage_update(void) {
     raw_fat_volume_t fat;
-    raw_fat_file_t file;
 
     if (!raw_fat_mount(&fat)) {
         return;
     }
-    buf_zero((uint8_t *)&file, sizeof(file));
-    if (!raw_fat_find_update_file(&fat, &file)) {
+    if (!raw_fat_find_update_file(&fat, &staged_file)) {
         return;
     }
 
-    raw_update_dir_byte_addr = file.dir_byte_addr;
     msc_update_candidate = 1;
     raw_update_streaming = 1;
-    if (!raw_fat_stage_update_file(&fat, &file)) {
+    if (!raw_fat_stage_update_file(&fat, &staged_file)) {
         fw_update_staging_failed();
-        raw_fat_delete_update_file(raw_update_dir_byte_addr);
+        raw_fat_delete_update_file(&staged_file);
         msc_update_candidate = 0;
     }
     raw_update_streaming = 0;
@@ -2762,7 +2839,7 @@ void usb_msc_poll(void) {
         if (!usb_msc_storage_begin()) {
             return;
         }
-        raw_fat_delete_update_file(raw_update_dir_byte_addr);
+        raw_fat_delete_update_file(&staged_file);
         usb_msc_storage_end();
         msc_update_candidate = 0;
         return;
@@ -2780,7 +2857,7 @@ void usb_msc_poll(void) {
         if (!fw_update_request_apply()) {
             fw_update_staging_failed();
         }
-        raw_fat_delete_update_file(raw_update_dir_byte_addr);
+        raw_fat_delete_update_file(&staged_file);
         usb_msc_storage_end();
         msc_update_candidate = 0;
     }
