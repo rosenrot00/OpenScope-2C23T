@@ -7347,6 +7347,7 @@ enum {
 static void ui_dim_behind_overlay(void) {
     enum { BOTTOM_BAR_H = 30 };
 
+    lcd_mark_dirty(0, DMM_STATUS_H, LCD_WIDTH, LCD_HEIGHT - DMM_STATUS_H); // lcd_pixel marks nothing
     for (uint16_t y = DMM_STATUS_H; y < LCD_HEIGHT - BOTTOM_BAR_H; ++y) {
         for (uint16_t x = (uint16_t)(y & 1u); x < LCD_WIDTH; x = (uint16_t)(x + 2u)) {
             lcd_pixel((int16_t)x, (int16_t)y, D_BG);
@@ -8599,8 +8600,8 @@ static void dmm_toggle_hold(void) {
         dmm_hold_active = 0;
         return;
     }
-    if (!dmm_hold_supported() || !dmm_has_real_numeric_reading()) {
-        return;
+    if (!dmm_hold_supported() || !dmm_has_real_numeric_reading() || !dmm_text_is_number(dmm_display_value())) {
+        return; // also not "RANGE" or "OVER" in REL
     }
 
     ui_text_copy(dmm_hold_value, dmm_display_value(), sizeof(dmm_hold_value)); // as shown, REL included
