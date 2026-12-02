@@ -18,7 +18,9 @@
 // Stock 2.0.2 LCD init at 0x080183D4: address setup 2, data setup 2.
 #define LCD_FSMC_WRITE_TIMING 0x00000202u
 #else
-#define LCD_FSMC_WRITE_TIMING 0x00000101u
+// Stock HW4.0 bootloader LCD init at 0x080044F0 also uses 0x0202. The
+// faster 0x0101 left some panels white on a cold boot.
+#define LCD_FSMC_WRITE_TIMING 0x00000202u
 #endif
 #define DMA_CH1_CLEAR_FLAGS 0x0000000Fu
 #define DMA_CH1_TC_FLAG     0x00000002u
@@ -152,9 +154,21 @@ static void lcd_data(uint16_t data) {
 void lcd_init(void) {
     fsmc_lcd_gpio_init();
 
+#if HW_TARGET_HW40
+    // On a cold boot nothing has reset the panel yet: the bootloader only
+    // initialises the LCD in IAP mode. Mirror its sequence at 0x08000BB4:
+    // PD6 low 1 ms, high, 10 ms, then 120 ms after sleep out.
+    gpio_clear(GPIOD_BASE, 1u << 6);
+    delay_ms(1);
+    gpio_set(GPIOD_BASE, 1u << 6);
+    delay_ms(10);
+    lcd_cmd(0x11);
+    delay_ms(120);
+#else
     lcd_cmd(0x28);
     lcd_cmd(0x11);
     delay_ms(60);
+#endif
     lcd_cmd(0x36); lcd_data(0xA0);
     lcd_cmd(0x3A); lcd_data(0x05);
     lcd_cmd(0xB2); lcd_data(0x0C); lcd_data(0x0C); lcd_data(0x00); lcd_data(0x33); lcd_data(0x33);
