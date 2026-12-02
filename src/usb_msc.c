@@ -1618,19 +1618,85 @@ done:
     return result;
 }
 
+// Frees a chain in batches that fit the shared cluster list. Each batch's
+// successor is read before the batch is freed; the guard stops on loops.
+static uint8_t raw_fat_release_chain(const raw_fat_volume_t *fat, uint32_t cluster) {
+    uint32_t last = raw_fat_cluster_count(fat) + 1u;
+    uint32_t guard = 0;
+    uint16_t count = 0;
+
+    while (cluster >= 2u && !raw_fat_cluster_is_eoc(fat, cluster)) {
+        if (cluster > last || ++guard > last) {
+            return 0;
+        }
+        raw_screenshot_clusters[count++] = cluster;
+        if (!raw_fat_next_cluster(fat, cluster, &cluster)) {
+            return 0;
+        }
+        if (count == SCREENSHOT_CLUSTER_COUNT && !raw_fat_write_cluster_range(fat, 0, count, 1)) {
+            return 0;
+        }
+        count %= SCREENSHOT_CLUSTER_COUNT;
+    }
+    return !count || raw_fat_write_cluster_range(fat, 0, count, 1);
+}
+
+// Marks the short entry at addr deleted, then the LFN entries in front of it:
+// ordinals 1, 2, ... up to the one flagged 0x40 (20 at most), all carrying the
+// short name's checksum. The walk stays inside the directory region (FAT32: cluster).
+static uint8_t raw_fat_mark_deleted(const raw_fat_volume_t *fat, uint32_t addr, uint8_t checksum) {
+    uint32_t bps = fat->bytes_per_sector;
+    uint32_t span = bps * fat->sectors_per_cluster;
+    uint32_t floor = fat->type == FAT_TYPE_32 ?
+        fat->data_lba * bps + (addr - fat->data_lba * bps) / span * span : fat->root_lba * bps;
+    uint32_t loaded = UINT32_MAX;
+    uint8_t done = 0;
+
+    for (uint8_t ordinal = 0; !done; ++ordinal, addr -= 32u) {
+        uint32_t base = addr & ~(uint32_t)(MSC_SECTOR_SIZE - 1u);
+        if (base != loaded) {
+            if ((loaded != UINT32_MAX && !w25q_write_sector(loaded, raw_write_sector)) ||
+                !w25q_read(base, raw_write_sector, MSC_SECTOR_SIZE)) {
+                return 0;
+            }
+            loaded = base;
+        }
+        uint8_t *entry = &raw_write_sector[addr - base];
+        if (ordinal && (entry[11] != 0x0Fu || entry[13] != checksum ||
+                        (entry[0] & 0xBFu) != ordinal)) {
+            break;
+        }
+        done = (ordinal && (entry[0] & 0x40u)) || ordinal == 20u || addr < floor + 32u;
+        entry[0] = 0xE5u;
+    }
+    return w25q_write_sector(loaded, raw_write_sector);
+}
+
+// Deleting only the short entry would leak the image's clusters and leave
+// orphaned LFN entries on every update. The entry is checked to still be a
+// .BIN file and is marked deleted before its chain is freed, so a failure
+// leaves lost clusters at worst, never an entry pointing at free space.
 static void raw_fat_delete_update_file(uint32_t byte_addr) {
-    uint32_t sector_addr = byte_addr & ~(uint32_t)(MSC_SECTOR_SIZE - 1u);
-    uint16_t off = (uint16_t)(byte_addr - sector_addr);
+    raw_fat_volume_t fat;
+    uint8_t entry[32];
+    uint8_t checksum = 0;
 
     if (!byte_addr) {
         return;
     }
     (void)raw_write_flush();
-    if (!w25q_read(sector_addr, raw_write_sector, MSC_SECTOR_SIZE)) {
+    if (!raw_fat_mount(&fat) || !w25q_read(byte_addr, entry, sizeof(entry)) ||
+        entry[0] == 0x00u || entry[0] == 0xE5u || (entry[11] & 0x18u) || !root_entry_ext_is_bin(entry)) {
         return;
     }
-    raw_write_sector[off] = 0xE5u;
-    (void)w25q_write_sector(sector_addr, raw_write_sector);
+    for (uint8_t i = 0; i < 11u; ++i) {
+        checksum = (uint8_t)(((checksum & 1u) << 7) + (checksum >> 1) + entry[i]);
+    }
+    uint32_t cluster = (uint32_t)entry[26] | ((uint32_t)entry[27] << 8) |
+        (fat.type == FAT_TYPE_32 ? (uint32_t)entry[20] << 16 | (uint32_t)entry[21] << 24 : 0u);
+    if (raw_fat_mark_deleted(&fat, byte_addr, checksum)) {
+        (void)raw_fat_release_chain(&fat, cluster);
+    }
     raw_write_loaded = 0;
     raw_write_dirty = 0;
 }

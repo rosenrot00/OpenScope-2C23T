@@ -757,7 +757,83 @@ static void test_failed_update_status_survives_cleanup(void) {
     }
 }
 
+static uint32_t test_fat_entry(const raw_fat_volume_t *fat, uint8_t copy, uint32_t cluster) {
+    uint32_t addr = (fat->fat_lba + (uint32_t)copy * fat->sectors_per_fat) * fat->bytes_per_sector +
+        raw_fat_entry_offset(fat, cluster);
+    return raw_fat_decode_entry(fat->type, cluster, disk + addr);
+}
+
+static void test_link_chain(const raw_fat_volume_t *fat, uint32_t first, uint32_t count) {
+    uint32_t eoc = fat->type == FAT_TYPE_16 ? 0xFFFFu : 0x0FFFu;
+    for (uint8_t copy = 0; copy < fat->fat_count; ++copy) {
+        for (uint32_t i = 0; i < count; ++i)
+            assert(raw_fat_write_entry_copy(fat, copy, first + i, i + 1u < count ? first + i + 1u : eoc));
+    }
+}
+
+// Writes the LFN entries for long_name into consecutive slots, highest ordinal first.
+static void test_put_lfn(uint8_t *slot, const char *long_name, const uint8_t *short_name) {
+    static const uint8_t offsets[13] = {1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30};
+    unsigned len = (unsigned)strlen(long_name);
+    unsigned count = (len + 12u) / 13u;
+    uint8_t sum = 0;
+    for (unsigned i = 0; i < 11u; ++i) sum = (uint8_t)(((sum & 1u) << 7) + (sum >> 1) + short_name[i]);
+    for (unsigned n = count; n >= 1u; --n, slot += 32) {
+        memset(slot, 0, 32);
+        slot[0] = (uint8_t)(n | (n == count ? 0x40u : 0u));
+        slot[11] = 0x0F;
+        slot[13] = sum;
+        for (unsigned k = 0; k < 13u; ++k) {
+            unsigned pos = (n - 1u) * 13u + k;
+            put_le16(slot + offsets[k], pos < len ? (uint8_t)long_name[pos] : (pos == len ? 0 : 0xFFFFu));
+        }
+    }
+}
+
+// Deleting the update file after an update used to blank only its short entry:
+// the cluster chain stayed allocated and the LFN entries stayed behind, so each
+// update took the image's size off the drive for good.
+static void test_update_delete_frees_space(uint16_t sector_bytes, uint8_t type,
+                                           uint32_t clusters, uint32_t lfn_slot) {
+    static const char long_name[] = "F2C23T-v2026.12.1-HW4.0-08007000.bin"; // three LFN entries
+    raw_fat_volume_t fat = setup(sector_bytes, type, 1);
+    uint8_t *root = disk + fat.root_lba * sector_bytes;
+    uint8_t *entry = root + (lfn_slot + 3u) * 32u;
+    uint32_t free_before = 0;
+    uint32_t free_after = 0;
+
+    test_link_chain(&fat, 2, 2); // KEEP.CSV owns clusters 2 and 3 and must survive.
+    put_le16(root + 26, 2);
+    assert(usb_msc_storage_free_kb(&free_before, 0));
+    for (uint32_t slot = 1; slot + 1u < lfn_slot; ++slot) root[slot * 32u] = 0xE5u;
+    memcpy(root + (lfn_slot - 1u) * 32u, "OTHER   TXT", 11);
+    root[(lfn_slot - 1u) * 32u + 11] = 0x20;
+    memcpy(entry, "F2C23T~1BIN", 11);
+    entry[11] = 0x20;
+    test_put_lfn(root + lfn_slot * 32u, long_name, entry);
+    put_le16(entry + 26, 4);
+    put_le32(entry + 28, clusters * sector_bytes);
+    test_link_chain(&fat, 4, clusters);
+
+    injected_update_error = FW_UPDATE_ERR_FLASH;
+    raw_fat_scan_and_stage_update();
+    assert(!msc_update_candidate);
+
+    for (uint8_t copy = 0; copy < fat.fat_count; ++copy) {
+        for (uint32_t cluster = 4; cluster < 4u + clusters; ++cluster) assert(!test_fat_entry(&fat, copy, cluster));
+        assert(test_fat_entry(&fat, copy, 2) == 3 && raw_fat_cluster_is_eoc(&fat, test_fat_entry(&fat, copy, 3)));
+    }
+    for (uint32_t slot = lfn_slot; slot <= lfn_slot + 3u; ++slot) assert(root[slot * 32u] == 0xE5u);
+    assert(!memcmp(root + (lfn_slot - 1u) * 32u, "OTHER   TXT", 11) && !memcmp(root, "KEEP    CSV", 11));
+    assert(usb_msc_storage_free_kb(&free_after, 0) && free_after == free_before);
+}
+
 int main(void) {
+    // 4096-byte sectors as on the device; the LFN entries straddle a flash sector.
+    test_update_delete_frees_space(4096, FAT_TYPE_12, 60, 126);
+    // Longer than the shared cluster list, so the chain is freed in batches.
+    test_update_delete_frees_space(512, FAT_TYPE_12, 400, 14);
+    test_update_delete_frees_space(512, FAT_TYPE_16, 450, 5);
     test_export(512, FAT_TYPE_12, 1);
     test_export(4096, FAT_TYPE_12, 2);
     test_export(512, FAT_TYPE_16, 1);
