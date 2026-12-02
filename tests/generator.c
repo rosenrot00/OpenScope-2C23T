@@ -143,6 +143,8 @@ void battery_update_charging_status(void) {}
 uint16_t battery_millivolts(void) { return 4000; }
 uint8_t battery_percent(void) { return 80; }
 uint8_t battery_is_charging(void) { return 0; }
+static uint32_t keys_down;
+uint32_t input_read_keys(void) { return keys_down; }
 void fw_update_status(fw_update_status_t *status) { memset(status, 0, sizeof(*status)); }
 
 static void setup(void) {
@@ -716,8 +718,21 @@ static void test_settings_factory_reset(void) {
     assert(!ui.reset_confirm && factory_resets == resets_before);
     assert(ui.overlay == UI_OVERLAY_SETTINGS);
 
+    // A double press no longer resets: OK has to be released, then held 2 s.
     ui_handle_menu_keys(KEY_OK);
+    keys_down = KEY_OK;
+    ui_tick(3000); // still the press that opened the dialog
     ui_handle_menu_keys(KEY_OK);
+    assert(factory_resets == resets_before);
+    keys_down = 0;
+    ui_tick(20);
+    keys_down = KEY_OK;
+    for (unsigned ms = 0; ms < 1980u; ms += 20u) {
+        ui_tick(20);
+    }
+    assert(factory_resets == resets_before);
+    ui_tick(20);
+    keys_down = 0;
     assert(factory_resets == resets_before + 1u);
     assert(reboots == reboots_before + 1u);
     assert(!gen_running && !tuning_word);

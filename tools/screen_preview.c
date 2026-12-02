@@ -127,6 +127,16 @@ static void shot(const char *name) {
     save(name);
 }
 
+// The two warning levels of the status-bar battery, on battery power.
+static void shoot_battery_warnings(void) {
+    charging = 0;
+    batt_pct = 18;
+    shot("dmm-28-battery-low");
+    batt_pct = 7;
+    shot("dmm-29-battery-critical");
+    batt_pct = 87;
+}
+
 int main(void) {
     host_display_begin_render();
     // ---- Multimeter: every state the reading card can be in ----
@@ -242,7 +252,7 @@ int main(void) {
     feed(1, "1235", 4, 0, 0, 2);
     batt_pct = 9; charging = 1;
     shot("dmm-27-low-battery-charging-usb");
-    batt_pct = 87; charging = 0;
+    shoot_battery_warnings();
 
     ui.overlay = UI_OVERLAY_MODE_MENU;
     for (uint8_t i = 0; i < 4u; ++i) {

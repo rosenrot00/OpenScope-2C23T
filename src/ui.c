@@ -4,6 +4,7 @@
 #include "dmm.h"
 #include "dmm_stats.h"
 #include "dmm_text.h"
+#include "hold_confirm.h"
 #include "display.h"
 #include "fw_update.h"
 #include "hw.h"
@@ -17,6 +18,8 @@
 #include "fft.h"
 #include "gfx.h"
 #include "ui_icons.h"
+#include "ui_palette.h"
+#include "ui_text.h"
 #include "arb_csv.h"
 
 #include <stdint.h>
@@ -165,7 +168,6 @@ typedef struct {
     uint16_t idle_ms;
     uint16_t battery_ms;
     uint16_t charger_ms;
-    uint16_t battery_blink_ms;
     uint16_t softkeys_ms;
     uint16_t scope_move_menu_ms;
     uint16_t scope_ms;
@@ -173,7 +175,6 @@ typedef struct {
     uint16_t screenshot_overlay_ms;
     uint16_t boot_export_overlay_ms;
     uint16_t scope_phase;
-    uint8_t battery_blink_on;
     uint8_t menu_index;
     uint8_t settings_row;
     uint8_t sleep_due;
@@ -252,7 +253,6 @@ static ui_state_t ui = {
     .gen_duty_percent = GEN_DEFAULT_DUTY_PERCENT,
     .gen_amp_tenths_v = GEN_DEFAULT_AMP_TENTHS,
     .gen_freq_hz = GEN_DEFAULT_FREQ_HZ,
-    .battery_blink_on = 1,
 };
 
 static uint8_t ui_load_pct;
@@ -506,7 +506,9 @@ enum {
     SCOPE_MOVE_MENU_MS = SCOPE_CHANNEL_MENU_MS,
     CHARGER_POLL_MS = 1000,
     BATTERY_MEASURE_MS = 10000,
-    BATTERY_LOW_BLINK_MS = 2000,
+    // The status-bar battery turns amber, then red with an alert icon.
+    BATTERY_WARN_PCT = 20,
+    STATUS_BATTERY_X = 279,
     BATTERY_LOW_PCT = 10,
     SCOPE_FRAME_MS = 40,
     SCOPE_STUB_FRAME_MS = 90,
@@ -545,41 +547,6 @@ enum {
     SCOPE_CURSOR_COUNT,
 };
 
-static const uint16_t C_BG = RGB565(2, 4, 8);
-static const uint16_t C_TOP = RGB565(8, 14, 22);
-static const uint16_t C_GRID = RGB565(26, 36, 48);
-static const uint16_t C_TEXT = RGB565(250, 252, 255);
-static const uint16_t C_MUTED = RGB565(148, 163, 184);
-static const uint16_t C_WARN = RGB565(244, 63, 94);
-static const uint16_t C_CH1 = RGB565(250, 204, 21);
-static const uint16_t C_CH2 = RGB565(0, 242, 254);
-static const uint16_t C_DMM = RGB565(52, 211, 153);
-static const uint16_t C_SCOPE = RGB565(56, 189, 248);
-static const uint16_t C_GEN = RGB565(192, 132, 252);
-
-// Modern UI palette (multimeter, menu, settings, scope).
-static const uint16_t D_BG = RGB565(11, 14, 19);
-static const uint16_t D_CARD = RGB565(21, 26, 34);
-static const uint16_t D_TRACK = RGB565(38, 45, 58);
-static const uint16_t D_TEXT = RGB565(243, 245, 249);
-static const uint16_t D_SUB = RGB565(199, 207, 219);
-static const uint16_t D_MUTED = RGB565(138, 148, 166);
-static const uint16_t D_ACCENT = RGB565(90, 200, 250);
-static const uint16_t D_ACCENT_TINT = RGB565(31, 58, 73);
-static const uint16_t D_AMBER = RGB565(255, 181, 71);
-static const uint16_t D_RED = RGB565(255, 92, 108);
-static const uint16_t D_RED_TEXT = RGB565(255, 122, 134);
-static const uint16_t D_RED_CARD = RGB565(58, 18, 25);
-static const uint16_t D_RED_SUB = RGB565(255, 201, 207);
-static const uint16_t D_GREEN = RGB565(52, 211, 153);
-static const uint16_t D_GREEN_CARD = RGB565(16, 36, 28);
-static const uint16_t D_GREEN_TINT = RGB565(27, 68, 52);
-static const uint16_t D_GREEN_SUB = RGB565(185, 233, 211);
-static const uint16_t D_GEN = RGB565(167, 139, 250);
-static const uint16_t D_SCOPE = RGB565(52, 211, 153);
-static const uint16_t D_PLOT = RGB565(14, 18, 25);
-static const uint16_t D_PLOT_DOT = RGB565(52, 62, 78);
-static const uint16_t D_PLOT_AXIS = RGB565(86, 100, 118);
 
 enum {
     DMM_GROUP_VOLTAGE,
@@ -783,7 +750,6 @@ static uint32_t scope_vdiv_mv(void);
 static int32_t scope_raw_delta_mv(uint8_t idx, uint8_t raw);
 static int32_t scope_signed_round_div(int32_t value, int32_t divisor);
 static void scope_format_signed_mv(char out[11], int32_t mv);
-static void scope_format_u32(char *out, uint32_t value);
 static uint16_t scope_visible_sample_count(void);
 static int32_t scope_h_pos_sample_offset(void);
 static uint16_t scope_capture_window_start(void);
@@ -793,7 +759,6 @@ static void scope_format_delta_level(char out[14]);
 static void scope_format_frequency_reading(char out[12], float hz);
 static void scope_text_copy(char *dst, const char *src, uint8_t max_len);
 static uint8_t scope_text_len(const char *text);
-static void ui_text_append(char *dst, const char *src, uint8_t max_len);
 static void scope_step_measure_param(int8_t dir);
 static void scope_toggle_measure_for_channel(uint8_t idx);
 static void scope_toggle_measure_visible(void);
@@ -967,11 +932,6 @@ static uint8_t battery_display_full(void) {
 
 static uint8_t battery_charge_indicator_visible(void) {
     return battery_is_charging();
-}
-
-static uint8_t battery_low_alert(void) {
-    (void)BATTERY_LOW_PCT;
-    return 0;
 }
 
 static void battery_snapshot_store(void) {
@@ -1533,9 +1493,7 @@ static void math_menu_step_selected(int8_t dir) {
 // ---------------------------------------------------------------------------
 
 static void scope_pretty_value(const char *in, char *out, uint8_t size);
-static void ui_text_append(char *dst, const char *src, uint8_t max_len);
 static uint8_t editor_dim_digits(const char *digits, uint8_t count);
-static void ui_text_copy(char *dst, const char *src, uint8_t max_len);
 static uint16_t scope_tint(uint16_t color, uint16_t under);
 static uint16_t scope_pill_width(const char *label, const char *value);
 static void scope_draw_pill(int16_t x, uint16_t y, const char *label, const char *value,
@@ -1566,9 +1524,12 @@ enum {
     UI_LIST_HEAD_H = 32,
 };
 
+static void ui_dim_behind_overlay(void);
+
 static uint16_t ui_list_begin(const char *title, const char *icon, uint16_t accent, uint16_t tint, uint8_t rows) {
     uint16_t h = (uint16_t)(UI_LIST_HEAD_H + rows * UI_LIST_ROW_H + 8u);
     uint16_t y = (uint16_t)((LCD_HEIGHT - h) / 2u + 4u);
+    ui_dim_behind_overlay();
     gfx_round_rect(UI_LIST_X - 4u, (uint16_t)(y - 4u), UI_LIST_W + 8u, (uint16_t)(h + 8u), 18, D_BG, D_BG);
     gfx_round_rect(UI_LIST_X, y, UI_LIST_W, h, 14, accent, D_BG);
     gfx_round_rect(UI_LIST_X + 2u, (uint16_t)(y + 2u), UI_LIST_W - 4u, (uint16_t)(h - 4u), 12, D_CARD, accent);
@@ -1582,8 +1543,8 @@ static uint16_t ui_list_begin(const char *title, const char *icon, uint16_t acce
 static uint16_t ui_list_row(uint16_t y, const char *label, const char *value,
                             uint8_t selected, uint8_t enabled, uint16_t accent) {
     uint16_t fill = selected ? gfx_blend(accent, D_CARD, 4) : D_CARD;
-    uint16_t label_fg = !enabled ? D_TRACK : (selected ? D_TEXT : D_MUTED);
-    uint16_t value_fg = !enabled ? D_TRACK : (selected ? accent : D_SUB);
+    uint16_t label_fg = !enabled ? D_DISABLED : (selected ? D_TEXT : D_MUTED);
+    uint16_t value_fg = !enabled ? D_DISABLED : (selected ? accent : D_SUB);
     if (selected) {
         gfx_round_rect(UI_LIST_X + 8u, y, UI_LIST_W - 16u, UI_LIST_ROW_H - 2u, 6, fill, D_CARD);
     }
@@ -1602,7 +1563,7 @@ static void ui_list_digits(uint16_t y, uint32_t value, uint8_t editing, uint8_t 
     uint16_t adv = gfx_text_width(&font_medium, "0");
     uint16_t unit_w = unit ? (uint16_t)(gfx_text_width(&font_medium, unit) + 4u) : 0u;
     int16_t x = (int16_t)(UI_LIST_X + UI_LIST_W - 16 - (int16_t)(adv * 4u + unit_w));
-    uint16_t fg = !enabled ? D_TRACK : (selected ? accent : D_SUB);
+    uint16_t fg = !enabled ? D_DISABLED : (selected ? accent : D_SUB);
 
     digits[0] = (char)('0' + ((value / 1000u) % 10u));
     digits[1] = (char)('0' + ((value / 100u) % 10u));
@@ -2362,8 +2323,6 @@ static const char *scope_param_value(uint8_t param) {
 // ---------------------------------------------------------------------------
 
 static void scope_pretty_value(const char *in, char *out, uint8_t size);
-static void ui_text_copy(char *dst, const char *src, uint8_t max_len);
-static uint8_t ui_text_equal(const char *a, const char *b);
 
 // Values as the chips show them: units spaced and cased ("20 mV", "1 µs"),
 // words in sentence case ("Auto", "Normal"), short codes kept (CH1, DC, X10).
@@ -2405,8 +2364,8 @@ static void ui_draw_chip(uint16_t x, uint16_t y, uint16_t w, const char *label, 
                          uint16_t accent, uint8_t active, uint8_t enabled) {
     char shown[16];
     uint16_t bg = ui_chip_frame(x, y, w, accent, active);
-    uint16_t label_fg = !enabled ? D_TRACK : (active ? accent : D_MUTED);
-    uint16_t value_fg = !enabled ? D_TRACK : (active ? D_TEXT : D_SUB);
+    uint16_t label_fg = !enabled ? D_DISABLED : (active ? accent : D_MUTED);
+    uint16_t value_fg = !enabled ? D_DISABLED : (active ? D_TEXT : D_SUB);
     const lcd_font_t *font = &font_medium;
 
     ui_chip_value(enabled ? value : "--", shown);
@@ -3272,43 +3231,6 @@ static uint8_t text_is_numeric_reading(const char *text) {
     return has_digit;
 }
 
-static void ui_text_copy(char *dst, const char *src, uint8_t max_len) {
-    uint8_t i = 0;
-
-    if (!max_len) {
-        return;
-    }
-    while (i < (uint8_t)(max_len - 1u) && src[i]) {
-        dst[i] = src[i];
-        ++i;
-    }
-    dst[i] = 0;
-}
-
-static void ui_text_append(char *dst, const char *src, uint8_t max_len) {
-    uint8_t pos = 0;
-
-    if (!max_len) {
-        return;
-    }
-    while (pos < (uint8_t)(max_len - 1u) && dst[pos]) {
-        ++pos;
-    }
-    while (pos < (uint8_t)(max_len - 1u) && *src) {
-        dst[pos++] = *src++;
-    }
-    dst[pos] = 0;
-}
-
-static uint8_t ui_text_equal(const char *a, const char *b) {
-    while (*a && *b) {
-        if (*a++ != *b++) {
-            return 0;
-        }
-    }
-    return *a == *b;
-}
-
 static void format_signed_fixed(int32_t value, char out[12]) {
     uint8_t pos = 0;
     uint32_t abs_value;
@@ -3796,6 +3718,50 @@ static void dmm_draw_pill(int16_t right, uint16_t y, const char *label, uint16_t
     dmm_draw_pill_icon(right, y, 0, label, fill, fg, under, left_out);
 }
 
+// Battery: a filled body with the percentage inside, split in two colours
+// exactly at the fill edge; a small tip, straight left and rounded right.
+// Returns 1 when the cell is critically low (alert icon beside it).
+static uint8_t ui_draw_status_battery(uint8_t pct_value, uint8_t charging) {
+    enum { BX = STATUS_BATTERY_X, BY = 5, BW = 30, BH = 13, BR = 3, TIP_W = 2, TIP_H = 6, TIP_R = 2 };
+    uint8_t full = battery_display_full();
+    uint8_t low = !charging && !full && pct_value <= BATTERY_WARN_PCT;
+    uint8_t critical = low && pct_value <= BATTERY_LOW_PCT;
+    uint16_t level = (charging || full) ? D_GREEN : (critical ? D_RED : (low ? D_AMBER : D_TEXT));
+    // A low cell has hardly any fill to colour, so the empty body and the
+    // number carry the warning (contrast 7.2:1 amber, 5.8:1 red).
+    uint16_t empty = critical ? D_RED_TINT : (low ? D_SETTINGS_TINT : D_TRACK);
+    uint16_t empty_text = critical ? D_RED_TEXT : (low ? D_AMBER : D_TEXT);
+    uint16_t fill = full ? BW : (uint16_t)((uint32_t)(pct_value > 100u ? 100u : pct_value) * BW / 100u);
+    uint16_t tx = BX + BW + 1u;
+    uint16_t ty = BY + (BH - TIP_H) / 2u;
+    char num[4];
+    uint16_t tw;
+    int16_t nx;
+
+    // Tip first, as the right half of a wider rounded shape; the body
+    // then covers its left half and one background column keeps the gap.
+    gfx_round_rect((uint16_t)(tx + TIP_W - 2u * TIP_R), ty, 2u * TIP_R, TIP_H, TIP_R, D_TRACK, D_BG);
+    lcd_rect((uint16_t)(tx - 1u), BY, 1, BH, D_BG);
+    // Body, then the level: the same rounded body in the level colour,
+    // cut off where the fill ends. The number is drawn twice, cut at the
+    // same edge: dark on the fill, light on the empty part.
+    gfx_round_rect(BX, BY, BW, BH, BR, empty, D_BG);
+    if (fill) {
+        gfx_clip(-32768, (int16_t)(BX + fill - 1u));
+        gfx_round_rect(BX, BY, BW, BH, BR, level, D_BG);
+        gfx_clip_reset();
+    }
+    scope_format_u32(num, full ? 100u : pct_value);
+    tw = gfx_text_width(&font_small, num);
+    nx = (int16_t)(BX + (BW - (int16_t)tw) / 2);
+    gfx_clip((int16_t)(BX + fill), 32767);
+    gfx_text(nx, BY, &font_small, num, empty_text, empty);
+    gfx_clip(-32768, (int16_t)(BX + fill - 1u));
+    gfx_text(nx, BY, &font_small, num, D_BG, level);
+    gfx_clip_reset();
+    return critical;
+}
+
 static void ui_draw_status_bar(const char *title, uint16_t dot) {
     uint8_t pct_value = battery_percent();
     int16_t x;
@@ -3804,44 +3770,12 @@ static void ui_draw_status_bar(const char *title, uint16_t dot) {
     gfx_round_rect(8, 8, 6, 6, 3, dot, D_BG);
     gfx_text(19, 5, &font_small, title, D_TEXT, D_BG);
 
-    // Battery: a filled body with the percentage inside, split in two colours
-    // exactly at the fill edge; a small tip, straight left and rounded right.
     {
-        enum { BX = 279, BY = 5, BW = 30, BH = 13, BR = 3, TIP_W = 2, TIP_H = 6, TIP_R = 2 };
-        uint8_t full = battery_display_full();
         uint8_t charging = battery_charge_indicator_visible();
-        uint16_t level = (charging || full) ? D_GREEN : (pct_value <= 10u ? D_RED : (pct_value <= 20u ? D_AMBER : D_TEXT));
-        uint16_t fill = full ? BW : (uint16_t)((uint32_t)(pct_value > 100u ? 100u : pct_value) * BW / 100u);
-        uint16_t tx = BX + BW + 1u;
-        uint16_t ty = BY + (BH - TIP_H) / 2u;
-        char num[4];
-        uint16_t tw;
-        int16_t nx;
-
-        // Tip first, as the right half of a wider rounded shape; the body
-        // then covers its left half and one background column keeps the gap.
-        gfx_round_rect((uint16_t)(tx + TIP_W - 2u * TIP_R), ty, 2u * TIP_R, TIP_H, TIP_R, D_TRACK, D_BG);
-        lcd_rect((uint16_t)(tx - 1u), BY, 1, BH, D_BG);
-        // Body, then the level: the same rounded body in the level colour,
-        // cut off where the fill ends. The number is drawn twice, cut at the
-        // same edge: dark on the fill, light on the empty part.
-        gfx_round_rect(BX, BY, BW, BH, BR, D_TRACK, D_BG);
-        if (fill) {
-            gfx_clip(-32768, (int16_t)(BX + fill - 1u));
-            gfx_round_rect(BX, BY, BW, BH, BR, level, D_BG);
-            gfx_clip_reset();
-        }
-        scope_format_u32(num, full ? 100u : pct_value);
-        tw = gfx_text_width(&font_small, num);
-        nx = (int16_t)(BX + (BW - (int16_t)tw) / 2);
-        gfx_clip((int16_t)(BX + fill), 32767);
-        gfx_text(nx, BY, &font_small, num, D_TEXT, D_TRACK);
-        gfx_clip(-32768, (int16_t)(BX + fill - 1u));
-        gfx_text(nx, BY, &font_small, num, D_BG, level);
-        gfx_clip_reset();
-        x = (int16_t)(BX - 4);
-        if (charging) {
-            dmm_icon((int16_t)(x - 11), 6, ICON_CHARGE_SM, D_GREEN, D_BG);
+        uint8_t critical = ui_draw_status_battery(pct_value, charging);
+        x = (int16_t)(STATUS_BATTERY_X - 4);
+        if (charging || critical) {
+            dmm_icon((int16_t)(x - 11), 6, charging ? ICON_CHARGE_SM : ICON_ALERT_SM, charging ? D_GREEN : D_RED, D_BG);
             x = (int16_t)(x - 15);
         }
     }
@@ -3866,7 +3800,7 @@ static uint16_t dmm_value_color(uint8_t warning) {
     if (warning) {
         return D_AMBER;
     }
-    return D_TEXT;
+    return dmm_hold_active ? D_SUB : D_TEXT; // a held reading reads as frozen
 }
 
 // A solid tag placed left-aligned at x; returns the x after it.
@@ -3892,7 +3826,7 @@ static void dmm_draw_card_header(uint16_t card_color, uint16_t title_color, uint
     title_end = gfx_text(DMM_IN_X, DMM_CARD_Y + 7, &font_medium, dmm_card_title(), title_color, card_color);
 
     if (dmm_hold_active) {
-        dmm_draw_pill_icon(right, DMM_CARD_Y + 8, ICON_PAUSE_SM, "HOLD", D_AMBER, D_BG, card_color, &right);
+        dmm_draw_pill_icon(right, DMM_CARD_Y + 8, ICON_PAUSE_SM, "HOLD", D_TEXT, D_BG, card_color, &right); // amber means CAUTION
     }
     if (dmm_rel_active) {
         dmm_draw_pill(right, DMM_CARD_Y + 8, "REL \xCE\x94", D_ACCENT, D_BG, card_color, &right);
@@ -4189,6 +4123,24 @@ static void dmm_draw_softkey_label(uint8_t mode, int16_t x, uint16_t fg, uint16_
     gfx_text((int16_t)(end + MARK_GAP), (int16_t)((CAP_MID_X2 - MARK_H + 1) / 2), &font_icons, mark, fg, fill);
 }
 
+// One dot per mode behind a softkey, the current one brighter: shows that
+// pressing the key again steps on, and how many modes the group holds.
+static void dmm_draw_group_dots(uint8_t group, uint16_t center_x, uint8_t active) {
+    enum { DOT = 2, STEP = 5, DOT_Y_OFFSET = 23 };
+    uint8_t count = dmm_groups[group].count;
+    uint8_t current = dmm_group_choice[group];
+    uint16_t x = (uint16_t)(center_x - (count * STEP - (STEP - DOT)) / 2u);
+
+    if (active && dmm_mode_group(ui.dmm_mode, &current) != group) {
+        current = 0xFFu; // AUTO is not part of the group
+    }
+    for (uint8_t i = 0; i < count; ++i) {
+        uint16_t on = active ? D_BG : D_SUB;
+        uint16_t off = active ? D_MUTED : D_DISABLED;
+        lcd_rect((uint16_t)(x + i * STEP), (uint16_t)(DMM_KEYS_Y + DOT_Y_OFFSET), DOT, DOT, i == current ? on : off);
+    }
+}
+
 static void draw_dmm_softkeys(void) {
     uint8_t selected = ui.dmm_mode == DMM_MODE_AUTO ? DMM_GROUP_VOLTAGE : dmm_mode_group(ui.dmm_mode, 0);
     lcd_rect(0, DMM_KEYS_Y - 2u, LCD_WIDTH, LCD_HEIGHT - DMM_KEYS_Y + 2u, D_BG);
@@ -4199,6 +4151,7 @@ static void draw_dmm_softkeys(void) {
         uint16_t fill = active ? D_ACCENT : D_CARD;
         gfx_round_rect(x, DMM_KEYS_Y, 71, DMM_KEYS_H, 13, fill, D_BG);
         dmm_draw_softkey_label(mode, (int16_t)x, active ? D_BG : D_SUB, fill);
+        dmm_draw_group_dots(i, (uint16_t)(x + 71u / 2u), active);
     }
 }
 
@@ -5117,26 +5070,6 @@ static uint16_t scope_range_code_for_channel(uint8_t idx) {
 
 static uint32_t scope_vdiv_mv(void) {
     return scope_vdiv_mv_for_channel(ui.active_ch == 2u ? 1u : 0u);
-}
-
-static void scope_format_u32(char *out, uint32_t value) {
-    char tmp[11];
-    uint8_t i = 0;
-    uint8_t j = 0;
-
-    if (!value) {
-        out[0] = '0';
-        out[1] = 0;
-        return;
-    }
-    while (value && i < sizeof(tmp)) {
-        tmp[i++] = (char)('0' + value % 10u);
-        value /= 10u;
-    }
-    while (i) {
-        out[j++] = tmp[--i];
-    }
-    out[j] = 0;
 }
 
 static void scope_text_copy(char *dst, const char *src, uint8_t max_len) {
@@ -7040,7 +6973,7 @@ static int16_t draw_editor_digits_dot(int16_t x, uint16_t y, const char *digits,
             gfx_round_rect((uint16_t)(x - 2), (uint16_t)(y + 1u), (uint16_t)(adv + 3u), 16, 4, accent, bg);
             gfx_text(x, (int16_t)y, &font_medium, text, D_BG, accent);
         } else {
-            gfx_text(x, (int16_t)y, &font_medium, text, i < dim ? D_TRACK : fg, bg);
+            gfx_text(x, (int16_t)y, &font_medium, text, i < dim ? D_DISABLED : fg, bg);
         }
         x = (int16_t)(x + (int16_t)adv);
         if ((int8_t)i == dot_after) {
@@ -7364,9 +7297,6 @@ enum {
 // Key hints and dialogs shared by the menu, settings and pop-ups.
 // ---------------------------------------------------------------------------
 
-static const uint16_t D_SETTINGS = RGB565(255, 181, 71);
-static const uint16_t D_SETTINGS_TINT = RGB565(66, 48, 20);
-static const uint16_t D_RED_TINT = RGB565(74, 24, 32);
 
 // A key cap: a small rounded chip holding an icon or a word.
 static int16_t ui_draw_keycap(int16_t x, int16_t y, const char *icon, const char *word, uint16_t under) {
@@ -7413,11 +7343,28 @@ enum {
 
 // A rounded dialog: icon + title, up to two lines, an optional progress bar
 // and an optional "‖▶ confirm / MENU cancel" row.
+// Behind a dialog or menu: a 50 % checkerboard of the background below the
+// status bar keeps the context recognisable while half-covered words no longer
+// read as content, and the bottom bar (key hints, softkeys) of the screen
+// behind is blanked so it cannot contradict the dialog's own keys.
+static void ui_dim_behind_overlay(void) {
+    enum { BOTTOM_BAR_H = 30 };
+
+    lcd_mark_dirty(0, DMM_STATUS_H, LCD_WIDTH, LCD_HEIGHT - DMM_STATUS_H); // lcd_pixel marks nothing
+    for (uint16_t y = DMM_STATUS_H; y < LCD_HEIGHT - BOTTOM_BAR_H; ++y) {
+        for (uint16_t x = (uint16_t)(y & 1u); x < LCD_WIDTH; x = (uint16_t)(x + 2u)) {
+            lcd_pixel((int16_t)x, (int16_t)y, D_BG);
+        }
+    }
+    lcd_rect(0, LCD_HEIGHT - BOTTOM_BAR_H, LCD_WIDTH, BOTTOM_BAR_H, D_BG);
+}
+
 static void ui_draw_modal(const char *icon, uint16_t tone, uint16_t tint,
                           const char *title, const char *line1, const char *line2,
                           int16_t progress, const char *confirm, const char *cancel) {
     enum { X = MODAL_X, Y = MODAL_Y, W = MODAL_W, H = MODAL_H };
 
+    ui_dim_behind_overlay();
     gfx_round_rect(X - 4u, Y - 4u, W + 8u, H + 8u, 20, D_BG, D_BG);
     gfx_round_rect(X, Y, W, H, 16, tone, D_BG);
     gfx_round_rect(X + 2u, Y + 2u, W - 4u, H - 4u, 14, D_CARD, tone);
@@ -7558,13 +7505,18 @@ static void draw_boot_export_overlay(void) {
     }
 }
 
+enum { RESET_HOLD_MS = 2000 };
+static hold_confirm_t reset_hold;
+
 static void draw_settings_reset_overlay(void) {
     if (ui.overlay != UI_OVERLAY_SETTINGS || !ui.reset_confirm) {
         return;
     }
+    uint8_t held = hold_confirm_percent(&reset_hold, RESET_HOLD_MS);
+
     ui_draw_modal(ICON_RESET_MD, D_RED, D_RED_TINT, "Factory reset",
                   "All settings and calibration will be lost.", "Screenshots and captures are kept.",
-                  -1, "Reset", "Cancel");
+                  held ? (int16_t)held : -1, held ? 0 : "Hold 2 s to reset", "Cancel");
 }
 
 // ---------------------------------------------------------------------------
@@ -7976,27 +7928,6 @@ static void ui_render_gen_params(void) {
 
 static void ui_render_gen_preview_params(void) {
     ui_render_job(UI_RENDER_GEN_PREVIEW_PARAMS);
-}
-
-static uint8_t battery_blink_tick(uint32_t elapsed_ms) {
-    if (!battery_low_alert()) {
-        ui.battery_blink_ms = 0;
-        if (!ui.battery_blink_on) {
-            ui.battery_blink_on = 1;
-            return 1;
-        }
-        return 0;
-    }
-
-    uint32_t next = (uint32_t)ui.battery_blink_ms + elapsed_ms;
-    if (next >= BATTERY_LOW_BLINK_MS) {
-        ui.battery_blink_ms = 0;
-        ui.battery_blink_on ^= 1u;
-        return 1;
-    }
-
-    ui.battery_blink_ms = (uint16_t)next;
-    return 0;
 }
 
 // Leaving the multimeter: gen_stop() silenced the generator on the way in,
@@ -8672,8 +8603,8 @@ static void dmm_toggle_hold(void) {
         dmm_hold_active = 0;
         return;
     }
-    if (!dmm_hold_supported() || !dmm_has_real_numeric_reading()) {
-        return;
+    if (!dmm_hold_supported() || !dmm_has_real_numeric_reading() || !dmm_text_is_number(dmm_display_value())) {
+        return; // also not "RANGE" or "OVER" in REL
     }
 
     ui_text_copy(dmm_hold_value, dmm_display_value(), sizeof(dmm_hold_value)); // as shown, REL included
@@ -10235,15 +10166,8 @@ static void ui_handle_menu_keys(uint32_t events) {
         if (events & KEY_MENU) {
             ui.reset_confirm = 0;
             ui_render();
-        } else if (events & KEY_OK) {
-            gen_stop();
-            settings_factory_reset();
-            // Reboot rather than try to unwind the live state by hand:
-            // ui_init() reads the settings once into static variables that
-            // nothing else re-reads, so only a restart is honest here.
-            board_reboot();
         }
-        return;
+        return; // OK only counts when held: see ui_reset_hold_tick()
     }
     ui.boot_export_state = BOOT_EXPORT_UI_NONE;
     ui.boot_export_overlay_ms = 0;
@@ -10284,6 +10208,7 @@ static void ui_handle_menu_keys(uint32_t events) {
         } else if (ui.settings_row == SETTINGS_ROW_RESET) {
             if (events & KEY_OK) {
                 ui.reset_confirm = 1;
+                hold_confirm_start(&reset_hold);
             }
         } else {
             settings_adjust_current(1);
@@ -11380,6 +11305,26 @@ static void scope_stream_telemetry(uint32_t elapsed_ms) {
     }
 }
 
+// Factory reset waits for OK to be held for RESET_HOLD_MS; a double press must
+// not erase settings and calibration. The bar in the dialog shows the hold.
+static void ui_reset_hold_tick(uint32_t elapsed_ms) {
+    uint8_t before = hold_confirm_percent(&reset_hold, RESET_HOLD_MS);
+
+    if (ui.overlay != UI_OVERLAY_SETTINGS || !ui.reset_confirm) {
+        return;
+    }
+    if (hold_confirm_tick(&reset_hold, (input_read_keys() & KEY_OK) != 0, elapsed_ms, RESET_HOLD_MS)) {
+        gen_stop();
+        settings_factory_reset();
+        // Reboot rather than try to unwind the live state by hand:
+        // ui_init() reads the settings once into static variables that
+        // nothing else re-reads, so only a restart is honest here.
+        board_reboot();
+    } else if (hold_confirm_percent(&reset_hold, RESET_HOLD_MS) != before) {
+        ui_render();
+    }
+}
+
 void ui_tick(uint32_t elapsed_ms) {
     uint8_t rendered = 0;
 
@@ -11430,7 +11375,6 @@ void ui_tick(uint32_t elapsed_ms) {
         ui.battery_ms = (uint16_t)battery_next;
     }
 
-    battery_changed = (uint8_t)(battery_blink_tick(elapsed_ms) || battery_changed);
 
     fw_update_status(&fw_status);
     uint8_t fw_update_changed = ui_fw_update_overlay_tick(&fw_status, elapsed_ms);
@@ -11489,6 +11433,7 @@ void ui_tick(uint32_t elapsed_ms) {
     }
 
     if (ui.overlay != UI_OVERLAY_NONE) {
+        ui_reset_hold_tick(elapsed_ms);
         if (battery_changed || fw_update_changed) {
             ui_render();
         }
