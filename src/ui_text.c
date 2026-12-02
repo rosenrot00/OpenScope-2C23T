@@ -97,3 +97,31 @@ uint8_t editor_dim_digits(const char *digits, uint8_t count) {
     }
     return dim;
 }
+
+void scope_format_frequency_reading(char out[12], float hz) {
+    char number[11];
+    uint32_t value_x10;
+    const char *unit;
+    uint8_t n;
+
+    // Lower case k, and Hz with only the H capital: the case is the unit.
+    if (hz < 1000u) {
+        value_x10 = (uint32_t)(hz * 10.0f + 0.5f);
+        unit = "Hz";
+    } else if (hz < 1000000u) {
+        value_x10 = (uint32_t)(hz / 100.0f + 0.5f);
+        unit = "kHz";
+    } else {
+        value_x10 = (uint32_t)(hz / 100000.0f + 0.5f);
+        unit = "MHz";
+    }
+    scope_format_u32(number, value_x10 / 10u);
+    ui_text_copy(out, number, 8);
+    n = scope_text_len(number);
+    out[n++] = '.';
+    out[n++] = (char)('0' + value_x10 % 10u);
+    while (*unit && n < 11u) {
+        out[n++] = *unit++;
+    }
+    out[n] = 0;
+}

@@ -18,5 +18,7 @@ void format_u16_3(uint16_t value, char out[4]);
 // never counted, so a value of zero still shows one solid 0 rather than
 // fading away altogether.
 uint8_t editor_dim_digits(const char *digits, uint8_t count);
+// A measured frequency with one decimal: "12.5kHz", "50.0Hz".
+void scope_format_frequency_reading(char out[12], float hz);
 
 #endif

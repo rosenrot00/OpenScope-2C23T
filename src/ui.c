@@ -21,6 +21,7 @@
 #include "ui_palette.h"
 #include "ui_text.h"
 #include "ui_status.h"
+#include "scope_overlay.h"
 #include "arb_csv.h"
 
 #include <stdint.h>
@@ -757,8 +758,6 @@ static uint16_t scope_capture_window_start(void);
 static uint16_t scope_trigger_screen_sample_pos(void);
 static void scope_format_delta_time(char out[14]);
 static void scope_format_delta_level(char out[14]);
-static void scope_format_frequency_reading(char out[12], float hz);
-static void scope_text_copy(char *dst, const char *src, uint8_t max_len);
 static void scope_step_measure_param(int8_t dir);
 static void scope_toggle_measure_for_channel(uint8_t idx);
 static void scope_toggle_measure_visible(void);
@@ -1335,7 +1334,7 @@ static const char *scope_vdiv_menu_label(void) {
     const char *unit;
 
     scope_vdiv_display(ui.active_ch == 2u ? 1u : 0u, &value, &unit);
-    scope_text_copy(label, value, sizeof(label));
+    ui_text_copy(label, value, sizeof(label));
     ui_text_append(label, unit, sizeof(label));
     return label;
 }
@@ -5055,19 +5054,6 @@ static uint32_t scope_vdiv_mv(void) {
     return scope_vdiv_mv_for_channel(ui.active_ch == 2u ? 1u : 0u);
 }
 
-static void scope_text_copy(char *dst, const char *src, uint8_t max_len) {
-    uint8_t i = 0;
-
-    if (!max_len) {
-        return;
-    }
-    while (i < (uint8_t)(max_len - 1u) && src[i]) {
-        dst[i] = src[i];
-        ++i;
-    }
-    dst[i] = 0;
-}
-
 static void scope_format_delta_time(char out[14]) {
     uint8_t x0 = scope_cursor_x[0];
     uint8_t x1 = scope_cursor_x[1];
@@ -5083,7 +5069,7 @@ static void scope_format_delta_time(char out[14]) {
         uint32_t ns = (uint32_t)dx * SCOPE_X_DIVS * 10u * unit_ns / 255u;
         if (ns < 1000u) {
             scope_format_u32(number, ns);
-            scope_text_copy(&out[3], number, 7);
+            ui_text_copy(&out[3], number, 7);
             n = (uint8_t)(3u + scope_text_len(number));
             out[n++] = 'N';
             out[n++] = 'S';
@@ -5092,7 +5078,7 @@ static void scope_format_delta_time(char out[14]) {
         }
         uint32_t us_x10 = (ns + 50u) / 100u;
         scope_format_u32(number, us_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + us_x10 % 10u);
@@ -5102,7 +5088,7 @@ static void scope_format_delta_time(char out[14]) {
     } else if (unit_ns < 100000u) {
         uint32_t us_x10 = ((uint32_t)dx * SCOPE_X_DIVS * unit_ns + 1275u) / 2550u;
         scope_format_u32(number, us_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + us_x10 % 10u);
@@ -5112,7 +5098,7 @@ static void scope_format_delta_time(char out[14]) {
     } else if (unit_ns < 10000000u) {
         uint32_t ms_x10 = ((uint32_t)dx * SCOPE_X_DIVS * (unit_ns / 1000u) + 1275u) / 2550u;
         scope_format_u32(number, ms_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + ms_x10 % 10u);
@@ -5122,7 +5108,7 @@ static void scope_format_delta_time(char out[14]) {
     } else {
         uint32_t s_x10 = ((uint32_t)dx * SCOPE_X_DIVS * (unit_ns / 10000000u) + 127u) / 255u;
         scope_format_u32(number, s_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + s_x10 % 10u);
@@ -5144,7 +5130,7 @@ static void scope_format_delta_level(char out[14]) {
     out[2] = ' ';
     if (mv < 1000u) {
         scope_format_u32(number, mv);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = 'M';
         out[n++] = 'V';
@@ -5152,7 +5138,7 @@ static void scope_format_delta_level(char out[14]) {
     } else {
         uint32_t v_x10 = (mv + 50u) / 100u;
         scope_format_u32(number, v_x10 / 10u);
-        scope_text_copy(&out[3], number, 7);
+        ui_text_copy(&out[3], number, 7);
         n = (uint8_t)(3u + scope_text_len(number));
         out[n++] = '.';
         out[n++] = (char)('0' + v_x10 % 10u);
@@ -5167,14 +5153,14 @@ static void scope_format_mv(char out[10], uint32_t mv, const char *suffix) {
 
     if (mv < 1000u) {
         scope_format_u32(number, mv);
-        scope_text_copy(out, number, 6);
+        ui_text_copy(out, number, 6);
         n = scope_text_len(number);
         out[n++] = 'M';
         out[n++] = 'V';
     } else {
         uint32_t v_x10 = (mv + 50u) / 100u;
         scope_format_u32(number, v_x10 / 10u);
-        scope_text_copy(out, number, 6);
+        ui_text_copy(out, number, 6);
         n = scope_text_len(number);
         out[n++] = '.';
         out[n++] = (char)('0' + v_x10 % 10u);
@@ -5241,7 +5227,7 @@ static void scope_format_freq(char out[10]) {
 
     if (hz < 1000u) {
         scope_format_u32(number, hz);
-        scope_text_copy(out, number, 6);
+        ui_text_copy(out, number, 6);
         n = scope_text_len(number);
         out[n++] = 'H';
         out[n++] = 'Z';
@@ -5249,7 +5235,7 @@ static void scope_format_freq(char out[10]) {
     } else {
         uint32_t khz_x10 = (hz + 50u) / 100u;
         scope_format_u32(number, khz_x10 / 10u);
-        scope_text_copy(out, number, 6);
+        ui_text_copy(out, number, 6);
         n = scope_text_len(number);
         out[n++] = '.';
         out[n++] = (char)('0' + khz_x10 % 10u);
@@ -5442,42 +5428,14 @@ static float scope_filtered_freq_hz(uint8_t idx) {
     return sum / SCOPE_FREQ_AVG_COUNT;
 }
 
-static void scope_format_frequency_reading(char out[12], float hz) {
-    char number[11];
-    uint32_t value_x10;
-    const char *unit;
-    uint8_t n;
-
-    // Lower case k, and Hz with only the H capital: the case is the unit.
-    if (hz < 1000u) {
-        value_x10 = (uint32_t)(hz * 10.0f + 0.5f);
-        unit = "Hz";
-    } else if (hz < 1000000u) {
-        value_x10 = (uint32_t)(hz / 100.0f + 0.5f);
-        unit = "kHz";
-    } else {
-        value_x10 = (uint32_t)(hz / 100000.0f + 0.5f);
-        unit = "MHz";
-    }
-    scope_format_u32(number, value_x10 / 10u);
-    scope_text_copy(out, number, 8);
-    n = scope_text_len(number);
-    out[n++] = '.';
-    out[n++] = (char)('0' + value_x10 % 10u);
-    while (*unit && n < 11u) {
-        out[n++] = *unit++;
-    }
-    out[n] = 0;
-}
-
 void ui_scope_frequency_text(char out[12], uint8_t idx) {
     float hz = ui.mode == UI_MODE_SCOPE && scope_frame_valid && idx < 2 && scope_ch_enabled[idx]
                  ? scope_filtered_freq_hz(idx) : 0;
     if (hz <= 0) {
-        scope_text_copy(out, "--", 11);
+        ui_text_copy(out, "--", 11);
     } else if (hz < 0.1f) {
         scope_format_u32(out, (uint32_t)(hz * 1000.0f + 0.5f));
-        scope_text_copy(out + scope_text_len(out), "mHz", 4);
+        ui_text_copy(out + scope_text_len(out), "mHz", 4);
     } else {
         scope_format_frequency_reading(out, hz);
     }
@@ -5502,7 +5460,7 @@ static void scope_measure_value_for(char out[12], uint8_t idx, uint8_t measure) 
     if (scope_frame_valid && measure != SCOPE_MEASURE_FREQ &&
         ((measure != SCOPE_MEASURE_VMAX && (frame_min == 0u || frame_min == 255u)) ||
          (measure != SCOPE_MEASURE_VMIN && (frame_max == 255u || frame_max == 0u)))) {
-        scope_text_copy(out, "CLIP", 11);
+        ui_text_copy(out, "CLIP", 11);
         return;
     }
     span_raw = max_raw >= min_raw ? (uint8_t)(max_raw - min_raw) : 0u;
@@ -5599,7 +5557,7 @@ static void scope_channel_range_text(uint8_t idx, char out[16]) {
     const char *value;
     const char *unit;
     scope_vdiv_display(idx, &value, &unit);
-    scope_text_copy(raw, value, sizeof(raw));
+    ui_text_copy(raw, value, sizeof(raw));
     ui_text_append(raw, unit, sizeof(raw));
     scope_pretty_value(raw, out, 16);
 }
@@ -5793,6 +5751,32 @@ static void draw_scope_measure_readout(uint16_t gx, uint16_t gy, uint16_t gw, ui
 
 static uint16_t scope_channel_color(uint8_t ch) {
     return ch == 2u ? C_CH2 : C_CH1;
+}
+
+static uint16_t scope_measure_pill_w(uint8_t ch, uint8_t measure) {
+    char value[12];
+    char pretty[16];
+    scope_measure_value_for(value, ch, measure);
+    scope_pretty_value(value, pretty, sizeof(pretty));
+    return scope_pill_width(scope_measure_pretty_label(measure), pretty);
+}
+
+// The box one channel's pills fill in draw_scope_measure_readout (called
+// with the plot inset by 6 px); empty while they are not shown.
+static scope_box_t scope_measure_box(uint8_t ch, uint16_t gx, uint16_t gw, uint16_t bottom) {
+    scope_box_t box = {0, 0, 0, 0};
+    uint8_t count = !SCOPE_UI_SAFE_STUB && scope_measure_visible && scope_frame_valid ? scope_measure_enabled_count(ch) : 0u;
+    uint16_t w = 0;
+
+    for (uint8_t m = 0; count && m < SCOPE_MEASURE_COUNT; ++m) {
+        if (scope_measure_enabled_for(ch, m) && scope_measure_pill_w(ch, m) > w) w = scope_measure_pill_w(ch, m);
+    }
+    if (!count) return box;
+    box.y0 = (int16_t)scope_measure_first_y(bottom, count);
+    box.y1 = (int16_t)(box.y0 + (count - 1u) * SCOPE_MEASURE_ROW_H + SCOPE_PILL_H);
+    box.x0 = (int16_t)(ch ? gx + gw - 6u - w : gx + 6u);
+    box.x1 = (int16_t)(box.x0 + w);
+    return box;
 }
 
 static int16_t scope_channel_center(int16_t base, uint8_t ch2) {
@@ -6008,23 +5992,27 @@ static void draw_scope_trigger_line(uint16_t gx, uint16_t gy, uint16_t gw, uint1
     center = scope_channel_center(scope_channel_base_center_for(src), src);
     y = scope_scaled_sample_y(src, ui.scope_trigger_level, center, (int16_t)gh,
                               (int16_t)(gy + 1u), (int16_t)(gy + gh - 2u));
+    // The dashes stop short of the measurement pills, and the tag moves off them.
+    scope_box_t pills[2] = {scope_measure_box(0, gx, gw, (uint16_t)(gy + gh)), scope_measure_box(1, gx, gw, (uint16_t)(gy + gh))};
     for (uint16_t x = (uint16_t)(gx + 1u); x < (uint16_t)(gx + gw - 1u); x = (uint16_t)(x + 8u)) {
-        lcd_rect(x, (uint16_t)y, 5, 1, color);
+        scope_box_t dash = {(int16_t)(x - SCOPE_OVERLAY_GAP_PX), y, (int16_t)(x + 5u + SCOPE_OVERLAY_GAP_PX), (int16_t)(y + 1)};
+        if (!scope_box_overlaps(dash, pills[0]) && !scope_box_overlaps(dash, pills[1])) lcd_rect(x, (uint16_t)y, 5, 1, color);
     }
     {
         char pretty[16];
         const char *icon = ui.scope_trigger_edge ? ICON_EDGE_FALL_SM : ICON_EDGE_RISE_SM;
         uint16_t fill = scope_tint(color, bg);
-        uint16_t w;
-        int16_t px;
+        scope_box_t plot = {(int16_t)gx, (int16_t)gy, (int16_t)(gx + gw), (int16_t)(gy + gh)};
+        scope_box_t tag;
         int16_t py = (int16_t)(y > (int16_t)(gy + 18u) ? y - 16 : y + 3);
 
         scope_pretty_value(level, pretty, sizeof(pretty));
-        w = (uint16_t)(gfx_text_width(&font_small, pretty) + 11u + 4u + 12u);
-        px = (int16_t)(gx + gw - 6u - w);
-        gfx_round_rect((uint16_t)px, (uint16_t)py, w, 14, 7, fill, bg);
-        gfx_text((int16_t)(px + 6), (int16_t)(py + 2), &font_icons, icon, color, fill);
-        gfx_text((int16_t)(px + 21), (int16_t)(py + 1), &font_small, pretty, color, fill);
+        tag = (scope_box_t){(int16_t)(gx + gw - 6u - (gfx_text_width(&font_small, pretty) + 11u + 4u + 12u)), py,
+                            (int16_t)(gx + gw - 6u), (int16_t)(py + 14)};
+        tag = scope_trigger_tag_place(tag, pills, plot);
+        gfx_round_rect((uint16_t)tag.x0, (uint16_t)tag.y0, (uint16_t)(tag.x1 - tag.x0), 14, 7, fill, bg);
+        gfx_text((int16_t)(tag.x0 + 6), (int16_t)(tag.y0 + 2), &font_icons, icon, color, fill);
+        gfx_text((int16_t)(tag.x0 + 21), (int16_t)(tag.y0 + 1), &font_small, pretty, color, fill);
     }
 }
 
