@@ -18,6 +18,7 @@
 #include "gfx.h"
 #include "ui_icons.h"
 #include "ui_palette.h"
+#include "ui_text.h"
 #include "arb_csv.h"
 
 #include <stdint.h>
@@ -748,7 +749,6 @@ static uint32_t scope_vdiv_mv(void);
 static int32_t scope_raw_delta_mv(uint8_t idx, uint8_t raw);
 static int32_t scope_signed_round_div(int32_t value, int32_t divisor);
 static void scope_format_signed_mv(char out[11], int32_t mv);
-static void scope_format_u32(char *out, uint32_t value);
 static uint16_t scope_visible_sample_count(void);
 static int32_t scope_h_pos_sample_offset(void);
 static uint16_t scope_capture_window_start(void);
@@ -758,7 +758,6 @@ static void scope_format_delta_level(char out[14]);
 static void scope_format_frequency_reading(char out[12], float hz);
 static void scope_text_copy(char *dst, const char *src, uint8_t max_len);
 static uint8_t scope_text_len(const char *text);
-static void ui_text_append(char *dst, const char *src, uint8_t max_len);
 static void scope_step_measure_param(int8_t dir);
 static void scope_toggle_measure_for_channel(uint8_t idx);
 static void scope_toggle_measure_visible(void);
@@ -1490,9 +1489,7 @@ static void math_menu_step_selected(int8_t dir) {
 // ---------------------------------------------------------------------------
 
 static void scope_pretty_value(const char *in, char *out, uint8_t size);
-static void ui_text_append(char *dst, const char *src, uint8_t max_len);
 static uint8_t editor_dim_digits(const char *digits, uint8_t count);
-static void ui_text_copy(char *dst, const char *src, uint8_t max_len);
 static uint16_t scope_tint(uint16_t color, uint16_t under);
 static uint16_t scope_pill_width(const char *label, const char *value);
 static void scope_draw_pill(int16_t x, uint16_t y, const char *label, const char *value,
@@ -2322,8 +2319,6 @@ static const char *scope_param_value(uint8_t param) {
 // ---------------------------------------------------------------------------
 
 static void scope_pretty_value(const char *in, char *out, uint8_t size);
-static void ui_text_copy(char *dst, const char *src, uint8_t max_len);
-static uint8_t ui_text_equal(const char *a, const char *b);
 
 // Values as the chips show them: units spaced and cased ("20 mV", "1 µs"),
 // words in sentence case ("Auto", "Normal"), short codes kept (CH1, DC, X10).
@@ -3230,43 +3225,6 @@ static uint8_t text_is_numeric_reading(const char *text) {
     }
 
     return has_digit;
-}
-
-static void ui_text_copy(char *dst, const char *src, uint8_t max_len) {
-    uint8_t i = 0;
-
-    if (!max_len) {
-        return;
-    }
-    while (i < (uint8_t)(max_len - 1u) && src[i]) {
-        dst[i] = src[i];
-        ++i;
-    }
-    dst[i] = 0;
-}
-
-static void ui_text_append(char *dst, const char *src, uint8_t max_len) {
-    uint8_t pos = 0;
-
-    if (!max_len) {
-        return;
-    }
-    while (pos < (uint8_t)(max_len - 1u) && dst[pos]) {
-        ++pos;
-    }
-    while (pos < (uint8_t)(max_len - 1u) && *src) {
-        dst[pos++] = *src++;
-    }
-    dst[pos] = 0;
-}
-
-static uint8_t ui_text_equal(const char *a, const char *b) {
-    while (*a && *b) {
-        if (*a++ != *b++) {
-            return 0;
-        }
-    }
-    return *a == *b;
 }
 
 static void format_signed_fixed(int32_t value, char out[12]) {
@@ -5108,26 +5066,6 @@ static uint16_t scope_range_code_for_channel(uint8_t idx) {
 
 static uint32_t scope_vdiv_mv(void) {
     return scope_vdiv_mv_for_channel(ui.active_ch == 2u ? 1u : 0u);
-}
-
-static void scope_format_u32(char *out, uint32_t value) {
-    char tmp[11];
-    uint8_t i = 0;
-    uint8_t j = 0;
-
-    if (!value) {
-        out[0] = '0';
-        out[1] = 0;
-        return;
-    }
-    while (value && i < sizeof(tmp)) {
-        tmp[i++] = (char)('0' + value % 10u);
-        value /= 10u;
-    }
-    while (i) {
-        out[j++] = tmp[--i];
-    }
-    out[j] = 0;
 }
 
 static void scope_text_copy(char *dst, const char *src, uint8_t max_len) {
