@@ -10319,6 +10319,34 @@ static void ui_handle_menu_keys(uint32_t events) {
     }
 }
 
+// LEFT/RIGHT on the choice rows of the sweep/FM menu. Sweep and FM exclude each
+// other, and a mode change is applied at once: switching off returns the output
+// to the carrier instead of leaving it on the last swept frequency.
+static void gen_sweep_menu_step_choice(int8_t step) {
+    switch (gen_sweep_row_selected) {
+        case 0:
+            gen_sweep_mode = (uint8_t)((gen_sweep_mode + step + 3) % 3);
+            if (gen_sweep_mode) {
+                gen_fm_mode = 0;
+                gen_fm_phase = 0;
+            }
+            break;
+        case 4:
+            gen_fm_mode = (uint8_t)((gen_fm_mode + step + 2) % 2);
+            if (gen_fm_mode) {
+                gen_sweep_mode = 0;
+                gen_sweep_elapsed_ms = 0;
+            }
+            break;
+        case 5:
+            gen_fm_source = (uint8_t)((gen_fm_source + step + 3) % 3);
+            return;
+        default:
+            return;
+    }
+    gen_apply();
+}
+
 static uint8_t ui_handle_keys_gen_sweep_menu(uint32_t events) {
     if (!gen_sweep_menu_active) {
         return 0;
@@ -10457,27 +10485,7 @@ static uint8_t ui_handle_keys_gen_sweep_menu(uint32_t events) {
         return 1;
     } 
     else if (events & (KEY_LEFT | KEY_RIGHT)) {
-        int8_t step = (events & KEY_RIGHT) ? 1 : -1;
-        
-        switch (gen_sweep_row_selected) {
-            case 0:
-                gen_sweep_mode = (uint8_t)((gen_sweep_mode + step + 3) % 3);
-                if (gen_sweep_mode) {
-                    gen_fm_mode = 0;
-                    gen_fm_phase = 0;
-                }
-                break;
-            case 4:
-                gen_fm_mode = (uint8_t)((gen_fm_mode + step + 2) % 2);
-                if (gen_fm_mode) {
-                    gen_sweep_mode = 0;
-                    gen_sweep_elapsed_ms = 0;
-                }
-                break;
-            case 5:
-                gen_fm_source = (uint8_t)((gen_fm_source + step + 3) % 3);
-                break;
-        }
+        gen_sweep_menu_step_choice((events & KEY_RIGHT) ? 1 : -1);
         ui_render_local_change();
         return 1;
     }

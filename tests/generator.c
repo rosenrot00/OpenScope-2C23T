@@ -348,6 +348,33 @@ static void test_sweep_units(void) {
     siggen_shutdown();
 }
 
+// Switching a running sweep or FM off in its menu must put the carrier back:
+// the output used to stay on the last swept frequency while the UI showed 1 kHz.
+static void test_sweep_off_restores_carrier(void) {
+    uint32_t carrier_word;
+
+    setup();
+    carrier_word = tuning_word;
+    siggen_sweep_start_hz = 100;
+    siggen_sweep_stop_hz = 9000;
+    gen_sweep_ms = 1000;
+    gen_sweep_menu_active = 1;
+    gen_sweep_row_selected = 0;
+    assert(ui_handle_keys_gen_sweep_menu(KEY_RIGHT) && gen_sweep_mode == 1);
+    ui_tick(500);
+    assert(tuning_word != carrier_word);
+    assert(ui_handle_keys_gen_sweep_menu(KEY_LEFT) && gen_sweep_mode == 0);
+    assert(tuning_word == carrier_word);
+
+    gen_sweep_row_selected = 4;
+    assert(ui_handle_keys_gen_sweep_menu(KEY_RIGHT) && gen_fm_mode == 1);
+    ui_tick(130);
+    assert(ui_handle_keys_gen_sweep_menu(KEY_LEFT) && gen_fm_mode == 0);
+    assert(tuning_word == carrier_word);
+    gen_sweep_menu_active = 0;
+    siggen_shutdown();
+}
+
 static void test_bode_units(void) {
     setup();
     ui.mode = UI_MODE_SCOPE;
@@ -799,6 +826,7 @@ int main(void) {
     test_bode_ownership();
     test_waveform_bounds();
     test_sweep_units();
+    test_sweep_off_restores_carrier();
     test_bode_units();
     test_mode_menu_keys();
     test_settings_export();
