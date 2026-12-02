@@ -1523,9 +1523,12 @@ enum {
     UI_LIST_HEAD_H = 32,
 };
 
+static void ui_dim_behind_overlay(void);
+
 static uint16_t ui_list_begin(const char *title, const char *icon, uint16_t accent, uint16_t tint, uint8_t rows) {
     uint16_t h = (uint16_t)(UI_LIST_HEAD_H + rows * UI_LIST_ROW_H + 8u);
     uint16_t y = (uint16_t)((LCD_HEIGHT - h) / 2u + 4u);
+    ui_dim_behind_overlay();
     gfx_round_rect(UI_LIST_X - 4u, (uint16_t)(y - 4u), UI_LIST_W + 8u, (uint16_t)(h + 8u), 18, D_BG, D_BG);
     gfx_round_rect(UI_LIST_X, y, UI_LIST_W, h, 14, accent, D_BG);
     gfx_round_rect(UI_LIST_X + 2u, (uint16_t)(y + 2u), UI_LIST_W - 4u, (uint16_t)(h - 4u), 12, D_CARD, accent);
@@ -7398,11 +7401,27 @@ enum {
 
 // A rounded dialog: icon + title, up to two lines, an optional progress bar
 // and an optional "‖▶ confirm / MENU cancel" row.
+// Behind a dialog or menu: a 50 % checkerboard of the background below the
+// status bar keeps the context recognisable while half-covered words no longer
+// read as content, and the bottom bar (key hints, softkeys) of the screen
+// behind is blanked so it cannot contradict the dialog's own keys.
+static void ui_dim_behind_overlay(void) {
+    enum { BOTTOM_BAR_H = 30 };
+
+    for (uint16_t y = DMM_STATUS_H; y < LCD_HEIGHT - BOTTOM_BAR_H; ++y) {
+        for (uint16_t x = (uint16_t)(y & 1u); x < LCD_WIDTH; x = (uint16_t)(x + 2u)) {
+            lcd_pixel((int16_t)x, (int16_t)y, D_BG);
+        }
+    }
+    lcd_rect(0, LCD_HEIGHT - BOTTOM_BAR_H, LCD_WIDTH, BOTTOM_BAR_H, D_BG);
+}
+
 static void ui_draw_modal(const char *icon, uint16_t tone, uint16_t tint,
                           const char *title, const char *line1, const char *line2,
                           int16_t progress, const char *confirm, const char *cancel) {
     enum { X = MODAL_X, Y = MODAL_Y, W = MODAL_W, H = MODAL_H };
 
+    ui_dim_behind_overlay();
     gfx_round_rect(X - 4u, Y - 4u, W + 8u, H + 8u, 20, D_BG, D_BG);
     gfx_round_rect(X, Y, W, H, 16, tone, D_BG);
     gfx_round_rect(X + 2u, Y + 2u, W - 4u, H - 4u, 14, D_CARD, tone);
