@@ -486,6 +486,37 @@ static void test_size_limits(void) {
     assert(status.error == FW_UPDATE_ERR_RANGE);
 }
 
+// Stage an 8 KiB image whose vector table holds the given stack pointer and
+// reset handler, and report whether the updater took it.
+static int image_with_vectors_is_staged(uint32_t sp, uint32_t pc) {
+    static uint8_t image[8192u];
+    fw_update_status_t status;
+
+    make_image(image, sizeof(image));
+    for (uint32_t i = 0; i < 4u; ++i) {
+        image[i] = (uint8_t)(sp >> (8u * i));
+        image[4u + i] = (uint8_t)(pc >> (8u * i));
+    }
+    flash_reset();
+    feed_image(image, sizeof(image), 4096u);
+    fw_update_status(&status);
+    return status.state == FW_UPDATE_STATE_READY;
+}
+
+// Only images linked for this hardware target may be staged. The other
+// target's slot starts 4 KiB away (0x08007000 vs 0x08008000), so its reset
+// handler would still lie inside this slot; flashed here it hangs the device.
+static void test_vector_targets(void) {
+    const uint32_t own_base = APP_BASE_ADDR;
+    const uint32_t other_base = APP_BASE_ADDR == 0x08007000u ? 0x08008000u : 0x08007000u;
+
+    assert(image_with_vectors_is_staged(0x20036078u, own_base + 0x201u)); // OpenScope
+    assert(image_with_vectors_is_staged(0x200360F0u, own_base + 0x19Du)); // stock 2.1.0
+    assert(!image_with_vectors_is_staged(0x20036078u, other_base + 0x201u));
+    assert(!image_with_vectors_is_staged(0x20038004u, own_base + 0x201u)); // SP past RAM
+    assert(!image_with_vectors_is_staged(0x20036078u, own_base + 0x200u)); // not Thumb
+}
+
 // The staging bookkeeping has to fit the RAM that is actually free. Tracking
 // halfwords cost APP_FLASH_SIZE_BYTES/16 bytes, which is 31 KiB for a 484 KiB
 // slot against about 8 KiB free.
@@ -510,6 +541,7 @@ int main(void) {
     test_partial_sector_is_rejected();
     test_restage();
     test_size_limits();
+    test_vector_targets();
     printf("fw_update: staging, bank routing, read-back and size limits passed "
            "(app %#x, stage %#x, %u B)\n",
            (unsigned)APP_BASE_ADDR, (unsigned)STAGE_BASE, (unsigned)STAGE_BYTES);
