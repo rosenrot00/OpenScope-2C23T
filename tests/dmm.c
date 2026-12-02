@@ -697,6 +697,29 @@ static void test_hold_freezes_statistics(void) {
     assert(dmm_stats.run.count == 6u && dmm_stats.run.max == 2000);
 }
 
+// AUTO says what the meter detected, named from the unit in the frame. The
+// decoder reads no AC/DC flag (frame[2] bit 0 is ignored, see above), so the
+// title names the quantity only and never claims AC or DC.
+static void test_auto_title(void) {
+    static const char *const voltage = "Auto \xC2\xB7 Voltage";
+    assert(!strcmp(dmm_auto_title("MV", "12.3"), voltage));
+    assert(!strcmp(dmm_auto_title("MOHM", "OPEN"), "Auto \xC2\xB7 Resistance"));
+    assert(!strcmp(dmm_auto_title("UF", "4.70"), "Auto \xC2\xB7 Capacitance"));
+    assert(!strcmp(dmm_auto_title("MA", "1.23"), "Auto \xC2\xB7 Current"));
+    assert(!strcmp(dmm_auto_title("DEG", "23"), "Auto \xC2\xB7 Temperature"));
+    assert(!strcmp(dmm_auto_title("V", "AUTO"), "Auto Detect"));
+    assert(!strcmp(dmm_auto_title("", "12"), "Auto Detect"));
+
+    setup(DMM_MODE_AUTO);
+    assert(!strcmp(dmm_card_title(), "Auto Detect"));
+    reading(0, "0507", 4, 0, 0, 2, "5.07", "V");
+    assert(!strcmp(dmm_card_title(), voltage));
+    reading(0, "1204", 2, 0x40, 0x20, 0, "1.204", "KOHM");
+    assert(!strcmp(dmm_card_title(), "Auto \xC2\xB7 Resistance"));
+    reading(1, "0507", 4, 0, 0, 2, "5.07", "V");
+    assert(!strcmp(dmm_card_title(), "DC Voltage"));
+}
+
 int main(void) {
     test_hold_freezes_statistics();
     test_hold_keeps_relative_value();
@@ -704,6 +727,7 @@ int main(void) {
     test_reading_goes_stale_without_frames();
     test_initial_uart_baud();
     test_stock_decoding();
+    test_auto_title();
     test_display_units_are_si();
     test_temperature_scale_changes_only_with_accepted_reading();
     test_dmm_group_selection();

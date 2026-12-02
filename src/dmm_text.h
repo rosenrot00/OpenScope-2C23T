@@ -13,4 +13,10 @@ uint8_t text_alpha_count(const char *text);
 // Drops leading zeros of an integer reading ("0012" -> "12"); decimals stay as sent.
 void normalize_plain_numeric_text(char text[10]);
 
+// Reading-card title in AUTO: the quantity the meter IC detected, named from
+// the wire unit ("KOHM" -> "Auto \xC2\xB7 Resistance"). The decoder reads no
+// AC/DC flag from the frame, so the title never claims AC or DC. "Auto
+// Detect" while the IC still shows AUTO or the unit is unknown.
+const char *dmm_auto_title(const char *unit, const char *value);
+
 #endif

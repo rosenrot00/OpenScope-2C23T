@@ -3,6 +3,7 @@
 #include "board.h"
 #include "dmm.h"
 #include "dmm_stats.h"
+#include "dmm_text.h"
 #include "display.h"
 #include "fw_update.h"
 #include "hw.h"
@@ -3875,11 +3876,17 @@ static int16_t dmm_draw_tag_left(int16_t x, uint16_t y, const char *icon, const 
     return (int16_t)(x + (int16_t)w);
 }
 
+// In AUTO the title names what the meter detected, once it reports a reading.
+static const char *dmm_card_title(void) {
+    if (ui.dmm_mode != DMM_MODE_AUTO || !dmm_has_reading()) return dmm_mode_names[ui.dmm_mode];
+    return dmm_auto_title(dmm_unit_text(), dmm_value_text());
+}
+
 static void dmm_draw_card_header(uint16_t card_color, uint16_t title_color, uint8_t warning) {
     int16_t right = (int16_t)(DMM_X + DMM_W - 12);
     int16_t title_end;
 
-    title_end = gfx_text(DMM_IN_X, DMM_CARD_Y + 7, &font_medium, dmm_mode_names[ui.dmm_mode], title_color, card_color);
+    title_end = gfx_text(DMM_IN_X, DMM_CARD_Y + 7, &font_medium, dmm_card_title(), title_color, card_color);
 
     if (dmm_hold_active) {
         dmm_draw_pill_icon(right, DMM_CARD_Y + 8, ICON_PAUSE_SM, "HOLD", D_AMBER, D_BG, card_color, &right);
