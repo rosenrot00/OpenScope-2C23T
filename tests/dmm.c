@@ -431,7 +431,7 @@ static void test_selected_temperature_scale(void) {
     ui.overlay = UI_OVERLAY_NONE;
     dmm_hold_active = 1;
     dmm_step_group(DMM_GROUP_SENSE, 1);
-    assert(!dmm_hold_active && dmm_stats.count == 1);
+    assert(!dmm_hold_active && dmm_stats.run.count == 1);
     assert(!strcmp(dmm_display_value(), "74.8"));
     assert(!strcmp(dmm_display_unit(), "~F"));
     assert(!strcmp(dmm_value_text(), "23.8")); // The decoder retains the wire value.
@@ -627,7 +627,27 @@ static void test_reading_goes_stale_without_frames(void) {
     dmm_started = dmm_powered = 0;
 }
 
+// AVG used to stop following once |delta| < count: 100 x 1.000 V then
+// 300 x 1.050 V showed about 1.025 V instead of 1.0375 V.
+static void test_average_follows_readings(void) {
+    uint8_t low[9], high[9];
+
+    setup(1);
+    dmm_stats_reset();
+    make_frame("1000", 2, 0, 0, 2, low);
+    make_frame("1050", 2, 0, 0, 2, high);
+    for (unsigned i = 0; i < 400u; ++i) {
+        (void)parse_frame(i < 100u ? low : high);
+        dmm_stats_update();
+    }
+    assert(!strcmp(dmm_display_value(), "1.050"));
+    assert(dmm_stats.valid && dmm_stats.run.count == 400u);
+    assert(dmm_running_mean(&dmm_stats.run) == 1038); // 1.0375 V, rounded half up
+    assert(dmm_stats.run.min == 1000 && dmm_stats.run.max == 1050);
+}
+
 int main(void) {
+    test_average_follows_readings();
     test_reading_goes_stale_without_frames();
     test_initial_uart_baud();
     test_stock_decoding();

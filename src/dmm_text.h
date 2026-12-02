@@ -1,5 +1,5 @@
-#ifndef DMM_TEXT_H
-#define DMM_TEXT_H
+#ifndef DMM_TEXT_MODULE_H
+#define DMM_TEXT_MODULE_H
 
 #include <stdint.h>
 

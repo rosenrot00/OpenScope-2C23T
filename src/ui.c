@@ -2,6 +2,7 @@
 
 #include "board.h"
 #include "dmm.h"
+#include "dmm_stats.h"
 #include "display.h"
 #include "fw_update.h"
 #include "hw.h"
@@ -202,10 +203,7 @@ typedef struct {
     uint8_t decimals;
     uint8_t zero_count;
     uint8_t zero_idle;
-    uint16_t count;
-    int32_t min_value;
-    int32_t avg_value;
-    int32_t max_value;
+    dmm_running_t run;
     char unit[6];
 } dmm_stats_t;
 
@@ -3392,7 +3390,7 @@ static void format_low_current_value(const char *text, char out[10]) {
 
 static void dmm_stats_reset(void) {
     dmm_stats.valid = 0;
-    dmm_stats.count = 0;
+    dmm_stats.run.count = 0;
     dmm_stats.zero_count = 0;
     dmm_stats.zero_idle = 0;
 }
@@ -3408,54 +3406,12 @@ static uint8_t dmm_stats_near_zero(int32_t value) {
     return value <= 5;
 }
 
-static uint8_t parse_fixed_decimal(const char *text, uint8_t decimals, int32_t *out) {
-    uint8_t negative = 0;
-    uint8_t seen_dot = 0;
-    uint8_t digits = 0;
-    uint8_t frac_digits = 0;
-    int32_t value = 0;
-
-    if (*text == '-') {
-        negative = 1;
-        ++text;
-    }
-
-    while (*text) {
-        if (*text >= '0' && *text <= '9') {
-            ++digits;
-            if (!seen_dot) {
-                value = value * 10 + (int32_t)(*text - '0');
-            } else if (frac_digits < decimals) {
-                value = value * 10 + (int32_t)(*text - '0');
-                ++frac_digits;
-            }
-        } else if (*text == '.' && !seen_dot) {
-            seen_dot = 1;
-        } else {
-            return 0;
-        }
-        ++text;
-    }
-
-    if (!digits) {
-        return 0;
-    }
-    while (frac_digits < decimals) {
-        value *= 10;
-        ++frac_digits;
-    }
-
-    *out = negative ? -value : value;
-    return 1;
-}
-
 static const char *dmm_display_value(void);
 static const char *dmm_display_unit(void);
 
 static void dmm_stats_update(void) {
     const char *unit;
     int32_t sample;
-    int32_t delta;
     uint8_t decimals;
     uint8_t near_zero;
 
@@ -3481,13 +3437,13 @@ static void dmm_stats_update(void) {
         }
         if (dmm_stats.zero_count >= DMM_STATS_ZERO_RESET_SAMPLES) {
             dmm_stats.valid = 0;
-            dmm_stats.count = 0;
+            dmm_stats.run.count = 0;
             dmm_stats.zero_idle = 1;
             dmm_stats.zero_count = DMM_STATS_ZERO_RESET_SAMPLES;
         }
     } else if (dmm_stats.zero_idle) {
         dmm_stats.valid = 0;
-        dmm_stats.count = 0;
+        dmm_stats.run.count = 0;
         dmm_stats.zero_idle = 0;
         dmm_stats.zero_count = 0;
     } else {
@@ -3501,10 +3457,7 @@ static void dmm_stats_update(void) {
         dmm_stats.valid = 1;
         dmm_stats.mode = ui.dmm_mode;
         dmm_stats.decimals = decimals;
-        dmm_stats.count = 1;
-        dmm_stats.min_value = sample;
-        dmm_stats.avg_value = sample;
-        dmm_stats.max_value = sample;
+        dmm_running_start(&dmm_stats.run, sample);
         ui_text_copy(dmm_stats.unit, unit, sizeof(dmm_stats.unit));
         if (!near_zero) {
             dmm_stats.zero_idle = 0;
@@ -3512,18 +3465,7 @@ static void dmm_stats_update(void) {
         return;
     }
 
-    if (sample < dmm_stats.min_value) {
-        dmm_stats.min_value = sample;
-    }
-    if (sample > dmm_stats.max_value) {
-        dmm_stats.max_value = sample;
-    }
-
-    if (dmm_stats.count < 60000u) {
-        ++dmm_stats.count;
-    }
-    delta = (int32_t)(sample - dmm_stats.avg_value);
-    dmm_stats.avg_value = (int32_t)(dmm_stats.avg_value + delta / (int32_t)dmm_stats.count);
+    dmm_running_add(&dmm_stats.run, sample);
 }
 
 static uint8_t dmm_live_open_display(void) {
@@ -4143,7 +4085,7 @@ static void dmm_draw_stats(void) {
         gfx_round_rect(x, DMM_STATS_Y, 98, DMM_STATS_H, 10, D_CARD, D_BG);
         gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 4, &font_small, labels[i], D_MUTED, D_CARD);
         if (valid) {
-            int32_t v = i == 0u ? dmm_stats.min_value : (i == 1u ? dmm_stats.avg_value : dmm_stats.max_value);
+            int32_t v = i == 0u ? dmm_stats.run.min : (i == 1u ? dmm_running_mean(&dmm_stats.run) : dmm_stats.run.max);
             dmm_format_fixed(v, dmm_stats.decimals, shown, 0, text);
             gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, text, D_TEXT, D_CARD);
         } else {
