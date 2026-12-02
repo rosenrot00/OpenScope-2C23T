@@ -646,7 +646,35 @@ static void test_average_follows_readings(void) {
     assert(dmm_stats.run.min == 1000 && dmm_stats.run.max == 1050);
 }
 
+static void set_reading(const char *value) {
+    strcpy(dmm_value, value);
+    assert(parse_fixed_units(dmm_value, &dmm_value_fixed));
+}
+
+// HOLD freezes what is on screen. In REL that is the difference; holding the
+// absolute value under a "REL" tag showed 1.050 where +0.050 had been.
+static void test_hold_keeps_relative_value(void) {
+    char shown[12];
+
+    setup(1);
+    dmm_valid = dmm_numeric_valid = 1;
+    strcpy(dmm_unit, "V");
+    set_reading("1.000");
+    dmm_toggle_relative();
+    set_reading("1.050");
+    strcpy(shown, dmm_display_value());
+    assert(!strcmp(shown, "0.0500"));
+    dmm_toggle_hold();
+    assert(dmm_hold_active && dmm_rel_active);
+    set_reading("2.000");
+    assert(!strcmp(dmm_display_value(), shown));
+    dmm_toggle_relative(); // the held value belongs to REL, so both end
+    assert(!dmm_rel_active && !dmm_hold_active);
+    assert(!strcmp(dmm_display_value(), "2.000"));
+}
+
 int main(void) {
+    test_hold_keeps_relative_value();
     test_average_follows_readings();
     test_reading_goes_stale_without_frames();
     test_initial_uart_baud();

@@ -3960,7 +3960,7 @@ static void dmm_draw_bar(const char *value, const char *unit, uint16_t card_colo
     }
     mag = v < 0 ? -v : v;
 
-    if (dmm_rel_active && !dmm_hold_active) {
+    if (dmm_rel_active) {
         uint16_t half = DMM_IN_W / 2u;
         uint16_t len = dmm_bar_length((uint32_t)mag, (uint32_t)fs, half);
         if (len) {
@@ -4016,7 +4016,7 @@ static void dmm_draw_reading_card(void) {
     dmm_draw_card_header(card, D_SUB, warning);
 
     // A relative reading is a difference: show its sign either way.
-    if (dmm_rel_active && !dmm_hold_active && dmm_text_is_number(value) && value[0] != '-') {
+    if (dmm_rel_active && dmm_text_is_number(value) && value[0] != '-') {
         signed_value[0] = '+';
         signed_value[1] = 0;
         ui_text_append(signed_value, value, sizeof(signed_value));
@@ -4024,7 +4024,7 @@ static void dmm_draw_reading_card(void) {
     }
     // ...and with the meter's own precision, not the four decimals of the
     // fixed-point difference.
-    if (dmm_rel_active && !dmm_hold_active && dmm_text_is_number(value)) {
+    if (dmm_rel_active && dmm_text_is_number(value)) {
         uint8_t keep = dmm_text_decimals(dmm_rel_ref_value);
         uint8_t has = dmm_text_decimals(value);
         if (value != signed_value) {
@@ -8649,16 +8649,16 @@ static void dmm_toggle_hold(void) {
         return;
     }
 
-    ui_text_copy(dmm_hold_value, dmm_live_display_value(), sizeof(dmm_hold_value));
+    ui_text_copy(dmm_hold_value, dmm_display_value(), sizeof(dmm_hold_value)); // as shown, REL included
     dmm_hold_range_decimals = dmm_text_decimals(dmm_value_text());
-    ui_text_copy(dmm_hold_unit, dmm_live_display_unit(), sizeof(dmm_hold_unit));
+    ui_text_copy(dmm_hold_unit, dmm_display_unit(), sizeof(dmm_hold_unit));
     dmm_hold_active = 1;
     dmm_stats_reset();
 }
 
 static void dmm_toggle_relative(void) {
     if (dmm_rel_active) {
-        dmm_rel_active = 0;
+        dmm_rel_active = dmm_hold_active = 0; // a value held in REL is a difference
         dmm_stats_reset();
         return;
     }
