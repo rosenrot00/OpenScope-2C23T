@@ -3835,7 +3835,7 @@ static uint16_t dmm_value_color(uint8_t warning) {
     if (warning) {
         return D_AMBER;
     }
-    return D_TEXT;
+    return dmm_hold_active ? D_SUB : D_TEXT; // a held reading reads as frozen
 }
 
 // A solid tag placed left-aligned at x; returns the x after it.
@@ -3861,7 +3861,7 @@ static void dmm_draw_card_header(uint16_t card_color, uint16_t title_color, uint
     title_end = gfx_text(DMM_IN_X, DMM_CARD_Y + 7, &font_medium, dmm_card_title(), title_color, card_color);
 
     if (dmm_hold_active) {
-        dmm_draw_pill_icon(right, DMM_CARD_Y + 8, ICON_PAUSE_SM, "HOLD", D_AMBER, D_BG, card_color, &right);
+        dmm_draw_pill_icon(right, DMM_CARD_Y + 8, ICON_PAUSE_SM, "HOLD", D_TEXT, D_BG, card_color, &right); // amber means CAUTION
     }
     if (dmm_rel_active) {
         dmm_draw_pill(right, DMM_CARD_Y + 8, "REL \xCE\x94", D_ACCENT, D_BG, card_color, &right);
