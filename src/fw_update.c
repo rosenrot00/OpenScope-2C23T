@@ -87,9 +87,13 @@ static uint8_t fw_sector_cover[FW_SECTOR_COVER_BYTES];
 static uint32_t fw_sector_index;
 static uint8_t fw_sector_held;
 
-static void flash_wait(uint32_t addr) {
-    while (FLASH_STS_OF(addr) & FLASH_STS_BSY) {
-    }
+#ifndef FW_FLASH_WAIT_POLLS
+#define FW_FLASH_WAIT_POLLS 0x00FFFFFFu
+#endif
+static uint8_t flash_wait(uint32_t addr) {
+    for (uint32_t polls = FW_FLASH_WAIT_POLLS; polls; --polls)
+        if (!(FLASH_STS_OF(addr) & FLASH_STS_BSY)) return 1;
+    return 0;
 }
 
 static void flash_unlock(uint32_t addr) {
@@ -110,12 +114,12 @@ static void flash_clear_status(uint32_t addr) {
 static uint8_t flash_erase_page(uint32_t addr) {
     uint8_t ok;
 
-    flash_wait(addr);
+    if (!flash_wait(addr)) return 0;
     flash_clear_status(addr);
     FLASH_CTRL_OF(addr) |= FLASH_CTRL_PER;
     FLASH_ADDR_OF(addr) = addr;
     FLASH_CTRL_OF(addr) |= FLASH_CTRL_STRT;
-    flash_wait(addr);
+    if (!flash_wait(addr)) return 0;
     FLASH_CTRL_OF(addr) &= ~FLASH_CTRL_PER;
     ok = (FLASH_STS_OF(addr) & (FLASH_STS_PGERR | FLASH_STS_WRPRTERR)) ? 0u : 1u;
     flash_clear_status(addr);
@@ -125,11 +129,11 @@ static uint8_t flash_erase_page(uint32_t addr) {
 static uint8_t flash_program_halfword(uint32_t addr, uint16_t value) {
     uint8_t ok;
 
-    flash_wait(addr);
+    if (!flash_wait(addr)) return 0;
     flash_clear_status(addr);
     FLASH_CTRL_OF(addr) |= FLASH_CTRL_PG;
     REG16(addr) = value;
-    flash_wait(addr);
+    if (!flash_wait(addr)) return 0;
     FLASH_CTRL_OF(addr) &= ~FLASH_CTRL_PG;
     ok = (FLASH_STS_OF(addr) & (FLASH_STS_PGERR | FLASH_STS_WRPRTERR)) ? 0u : 1u;
     flash_clear_status(addr);
@@ -349,14 +353,21 @@ static uint8_t fw_sector_commit(uint8_t force) {
         return 0;
     }
 
+    if (!flash_wait(FW_STAGE_BASE)) {
+        fw_sector_release();
+        fw_set_error(FW_UPDATE_ERR_FLASH);
+        return 0;
+    }
     flash_unlock(FW_STAGE_BASE);
+    // A preceding timed-out operation may have completed since the last call.
+    FLASH_CTRL_OF(FW_STAGE_BASE) &= ~(FLASH_CTRL_PER | FLASH_CTRL_PG);
     if (bit_get(fw_stage_sectors, sector)) {
         ok = fw_stage_matches(sector, fw_sector_buffer) ? 1u :
              fw_stage_rewrite_page(sector, fw_sector_buffer);
     } else {
         ok = fw_stage_write_new_sector(sector, fw_sector_buffer);
     }
-    flash_lock(FW_STAGE_BASE);
+    if (!(FLASH_STS_OF(FW_STAGE_BASE) & FLASH_STS_BSY)) flash_lock(FW_STAGE_BASE);
     fw_sector_release();
 
     if (!ok) {

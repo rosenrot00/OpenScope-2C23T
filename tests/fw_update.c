@@ -61,6 +61,7 @@ static uint32_t drop_writes_from = 0xFFFFFFFFu;
 static uint32_t fail_erase_page = 0xFFFFFFFFu;
 static unsigned erase_count;
 static unsigned program_count;
+static unsigned busy_after_op;
 
 #define STS_W1C (STS_EOP | STS_PGERR | STS_WRPRTERR)
 
@@ -99,6 +100,7 @@ static void do_erase(unsigned bank) {
         return;
     }
     ++erase_count;
+    if (busy_after_op) banks[bank].sts |= 1u;
     for (uint32_t i = 0; i < PAGE_SIZE; i += 2u) {
         cells[(addr - STAGE_BASE + i) / 2u] = 0xFFFFu;
     }
@@ -119,6 +121,7 @@ static void reconcile(void) {
             break;
         }
         ++program_count;
+        if (busy_after_op) banks[bank].sts |= 1u;
         if (old != 0xFFFFu && want != old) {
             banks[bank].sts |= STS_PGERR;
         }
@@ -211,6 +214,7 @@ static uint16_t *test_reg16(uint32_t addr) {
 
 // Build the real staging code without the Cortex-M interrupt instructions.
 #define __asm__
+#define FW_FLASH_WAIT_POLLS 8u
 #define volatile(...)
 #include "../src/fw_update.c"
 #undef volatile
@@ -228,6 +232,7 @@ static void flash_reset(void) {
     fail_erase_page = 0xFFFFFFFFu;
     erase_count = 0;
     program_count = 0;
+    busy_after_op = 0;
     // fw_update_clear() refuses to run while an apply is pending, which is
     // right on the device and in the way here.
     fw_status.state = FW_UPDATE_STATE_IDLE;
@@ -532,7 +537,26 @@ static void test_ram_budget(void) {
            (unsigned)(STAGE_BYTES / 16u));
 }
 
+static void test_busy_timeout(void) {
+    unsigned bank = bank_of(STAGE_BASE);
+    flash_reset();
+    banks[bank].sts = 1u;
+    assert(!flash_erase_page(STAGE_BASE) && !flash_program_halfword(STAGE_BASE, 0));
+    assert(!erase_count && !program_count && banks[bank].ctrl == CTRL_LOCK);
+    for (unsigned program = 0; program < 2; ++program) {
+        flash_reset();
+        flash_unlock(STAGE_BASE);
+        busy_after_op = 1;
+        assert(!(program ? flash_program_halfword(STAGE_BASE, 0) : flash_erase_page(STAGE_BASE)));
+        assert(program_count == program && erase_count == 1u - program);
+        assert(!flash_program_halfword(STAGE_BASE + 2, 0));
+        assert(program_count == program);
+    }
+    flash_reset();
+}
+
 int main(void) {
+    test_busy_timeout();
     uint8_t seen[PAGE_SIZE / 2u] = {0};
     for (uint32_t pos = 0; pos < PAGE_SIZE; pos += 2u) {
         uint32_t off = install_halfword_offset(pos, PAGE_SIZE, 1);
