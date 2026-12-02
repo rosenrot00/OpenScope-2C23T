@@ -62,6 +62,12 @@ void (*const vector_table[128])(void) = {
 #define GPIOA_BRR   0x40010814u
 #define GPIOB_CRL   0x40010C00u
 #define GPIOB_BSRR  0x40010C10u
+#define GPIOB_BRR   0x40010C14u
+#define SCB_AIRCR   0xE000ED0Cu
+#define AIRCR_SYSRESETREQ 0x05FA0004u // VECTKEY | SYSRESETREQ
+// Long enough for the supply to collapse once the power latch is released
+// (tens of milliseconds at any core clock), short enough to restart promptly on USB.
+#define FAULT_POWER_DOWN_LOOPS 4000000u
 
 __attribute__((naked))
 void Reset_Handler(void) {
@@ -138,7 +144,14 @@ void Reset_Handler_C(void) {
     }
 }
 
+// A fault or stray interrupt used to spin forever with PB2 still holding the
+// power on: black screen, keys dead, battery draining. Release the latch so a
+// battery-powered device switches off; on USB power it is still running, so restart.
 void Default_Handler(void) {
+    REG32(GPIOB_BRR) = 1u << 2;
+    for (volatile uint32_t i = 0; i < FAULT_POWER_DOWN_LOOPS; ++i) {
+    }
+    REG32(SCB_AIRCR) = AIRCR_SYSRESETREQ;
     while (1) {
     }
 }

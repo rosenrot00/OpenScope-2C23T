@@ -77,8 +77,10 @@ static uint8_t fw_sector_cover[FW_SECTOR_COVER_BYTES];
 static uint32_t fw_sector_index;
 static uint8_t fw_sector_held;
 
+// Bounded like the RAM installer: a controller stuck busy shows up as a
+// read-back mismatch instead of a hang.
 static void flash_wait(uint32_t addr) {
-    while (FLASH_STS_OF(addr) & FLASH_STS_BSY) {
+    for (uint32_t timeout = 0x00FFFFFFu; (FLASH_STS_OF(addr) & FLASH_STS_BSY) && timeout; --timeout) {
     }
 }
 
