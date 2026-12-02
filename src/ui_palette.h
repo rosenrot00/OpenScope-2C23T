@@ -25,6 +25,9 @@ enum {
     D_TEXT = RGB565(243, 245, 249),
     D_SUB = RGB565(199, 207, 219),
     D_MUTED = RGB565(138, 148, 166),
+    // Unavailable labels and values, leading zeros: 4.0:1 on D_CARD, readable
+    // yet clearly below D_MUTED (6.0:1). D_TRACK (1.26:1) is for surfaces only.
+    D_DISABLED = RGB565(110, 122, 140),
     D_ACCENT = RGB565(90, 200, 250),
     D_ACCENT_TINT = RGB565(31, 58, 73),
     D_AMBER = RGB565(255, 181, 71),

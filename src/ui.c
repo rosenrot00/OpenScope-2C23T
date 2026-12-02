@@ -1539,8 +1539,8 @@ static uint16_t ui_list_begin(const char *title, const char *icon, uint16_t acce
 static uint16_t ui_list_row(uint16_t y, const char *label, const char *value,
                             uint8_t selected, uint8_t enabled, uint16_t accent) {
     uint16_t fill = selected ? gfx_blend(accent, D_CARD, 4) : D_CARD;
-    uint16_t label_fg = !enabled ? D_TRACK : (selected ? D_TEXT : D_MUTED);
-    uint16_t value_fg = !enabled ? D_TRACK : (selected ? accent : D_SUB);
+    uint16_t label_fg = !enabled ? D_DISABLED : (selected ? D_TEXT : D_MUTED);
+    uint16_t value_fg = !enabled ? D_DISABLED : (selected ? accent : D_SUB);
     if (selected) {
         gfx_round_rect(UI_LIST_X + 8u, y, UI_LIST_W - 16u, UI_LIST_ROW_H - 2u, 6, fill, D_CARD);
     }
@@ -1559,7 +1559,7 @@ static void ui_list_digits(uint16_t y, uint32_t value, uint8_t editing, uint8_t 
     uint16_t adv = gfx_text_width(&font_medium, "0");
     uint16_t unit_w = unit ? (uint16_t)(gfx_text_width(&font_medium, unit) + 4u) : 0u;
     int16_t x = (int16_t)(UI_LIST_X + UI_LIST_W - 16 - (int16_t)(adv * 4u + unit_w));
-    uint16_t fg = !enabled ? D_TRACK : (selected ? accent : D_SUB);
+    uint16_t fg = !enabled ? D_DISABLED : (selected ? accent : D_SUB);
 
     digits[0] = (char)('0' + ((value / 1000u) % 10u));
     digits[1] = (char)('0' + ((value / 100u) % 10u));
@@ -2362,8 +2362,8 @@ static void ui_draw_chip(uint16_t x, uint16_t y, uint16_t w, const char *label, 
                          uint16_t accent, uint8_t active, uint8_t enabled) {
     char shown[16];
     uint16_t bg = ui_chip_frame(x, y, w, accent, active);
-    uint16_t label_fg = !enabled ? D_TRACK : (active ? accent : D_MUTED);
-    uint16_t value_fg = !enabled ? D_TRACK : (active ? D_TEXT : D_SUB);
+    uint16_t label_fg = !enabled ? D_DISABLED : (active ? accent : D_MUTED);
+    uint16_t value_fg = !enabled ? D_DISABLED : (active ? D_TEXT : D_SUB);
     const lcd_font_t *font = &font_medium;
 
     ui_chip_value(enabled ? value : "--", shown);
@@ -7009,7 +7009,7 @@ static int16_t draw_editor_digits_dot(int16_t x, uint16_t y, const char *digits,
             gfx_round_rect((uint16_t)(x - 2), (uint16_t)(y + 1u), (uint16_t)(adv + 3u), 16, 4, accent, bg);
             gfx_text(x, (int16_t)y, &font_medium, text, D_BG, accent);
         } else {
-            gfx_text(x, (int16_t)y, &font_medium, text, i < dim ? D_TRACK : fg, bg);
+            gfx_text(x, (int16_t)y, &font_medium, text, i < dim ? D_DISABLED : fg, bg);
         }
         x = (int16_t)(x + (int16_t)adv);
         if ((int8_t)i == dot_after) {
