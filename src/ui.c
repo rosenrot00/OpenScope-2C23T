@@ -4,6 +4,7 @@
 #include "dmm.h"
 #include "dmm_stats.h"
 #include "dmm_text.h"
+#include "hold_confirm.h"
 #include "display.h"
 #include "fw_update.h"
 #include "hw.h"
@@ -7500,13 +7501,18 @@ static void draw_boot_export_overlay(void) {
     }
 }
 
+enum { RESET_HOLD_MS = 2000 };
+static hold_confirm_t reset_hold;
+
 static void draw_settings_reset_overlay(void) {
     if (ui.overlay != UI_OVERLAY_SETTINGS || !ui.reset_confirm) {
         return;
     }
+    uint8_t held = hold_confirm_percent(&reset_hold, RESET_HOLD_MS);
+
     ui_draw_modal(ICON_RESET_MD, D_RED, D_RED_TINT, "Factory reset",
                   "All settings and calibration will be lost.", "Screenshots and captures are kept.",
-                  -1, "Reset", "Cancel");
+                  held ? (int16_t)held : -1, held ? 0 : "Hold 2 s to reset", "Cancel");
 }
 
 // ---------------------------------------------------------------------------
@@ -10156,15 +10162,8 @@ static void ui_handle_menu_keys(uint32_t events) {
         if (events & KEY_MENU) {
             ui.reset_confirm = 0;
             ui_render();
-        } else if (events & KEY_OK) {
-            gen_stop();
-            settings_factory_reset();
-            // Reboot rather than try to unwind the live state by hand:
-            // ui_init() reads the settings once into static variables that
-            // nothing else re-reads, so only a restart is honest here.
-            board_reboot();
         }
-        return;
+        return; // OK only counts when held: see ui_reset_hold_tick()
     }
     ui.boot_export_state = BOOT_EXPORT_UI_NONE;
     ui.boot_export_overlay_ms = 0;
@@ -10205,6 +10204,7 @@ static void ui_handle_menu_keys(uint32_t events) {
         } else if (ui.settings_row == SETTINGS_ROW_RESET) {
             if (events & KEY_OK) {
                 ui.reset_confirm = 1;
+                hold_confirm_start(&reset_hold);
             }
         } else {
             settings_adjust_current(1);
@@ -11288,6 +11288,26 @@ static void scope_stream_telemetry(uint32_t elapsed_ms) {
     }
 }
 
+// Factory reset waits for OK to be held for RESET_HOLD_MS; a double press must
+// not erase settings and calibration. The bar in the dialog shows the hold.
+static void ui_reset_hold_tick(uint32_t elapsed_ms) {
+    uint8_t before = hold_confirm_percent(&reset_hold, RESET_HOLD_MS);
+
+    if (ui.overlay != UI_OVERLAY_SETTINGS || !ui.reset_confirm) {
+        return;
+    }
+    if (hold_confirm_tick(&reset_hold, (input_read_keys() & KEY_OK) != 0, elapsed_ms, RESET_HOLD_MS)) {
+        gen_stop();
+        settings_factory_reset();
+        // Reboot rather than try to unwind the live state by hand:
+        // ui_init() reads the settings once into static variables that
+        // nothing else re-reads, so only a restart is honest here.
+        board_reboot();
+    } else if (hold_confirm_percent(&reset_hold, RESET_HOLD_MS) != before) {
+        ui_render();
+    }
+}
+
 void ui_tick(uint32_t elapsed_ms) {
     uint8_t rendered = 0;
 
@@ -11396,6 +11416,7 @@ void ui_tick(uint32_t elapsed_ms) {
     }
 
     if (ui.overlay != UI_OVERLAY_NONE) {
+        ui_reset_hold_tick(elapsed_ms);
         if (battery_changed || fw_update_changed) {
             ui_render();
         }
