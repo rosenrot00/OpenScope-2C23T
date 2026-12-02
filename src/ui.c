@@ -166,7 +166,6 @@ typedef struct {
     uint16_t idle_ms;
     uint16_t battery_ms;
     uint16_t charger_ms;
-    uint16_t battery_blink_ms;
     uint16_t softkeys_ms;
     uint16_t scope_move_menu_ms;
     uint16_t scope_ms;
@@ -174,7 +173,6 @@ typedef struct {
     uint16_t screenshot_overlay_ms;
     uint16_t boot_export_overlay_ms;
     uint16_t scope_phase;
-    uint8_t battery_blink_on;
     uint8_t menu_index;
     uint8_t settings_row;
     uint8_t sleep_due;
@@ -253,7 +251,6 @@ static ui_state_t ui = {
     .gen_duty_percent = GEN_DEFAULT_DUTY_PERCENT,
     .gen_amp_tenths_v = GEN_DEFAULT_AMP_TENTHS,
     .gen_freq_hz = GEN_DEFAULT_FREQ_HZ,
-    .battery_blink_on = 1,
 };
 
 static uint8_t ui_load_pct;
@@ -507,7 +504,9 @@ enum {
     SCOPE_MOVE_MENU_MS = SCOPE_CHANNEL_MENU_MS,
     CHARGER_POLL_MS = 1000,
     BATTERY_MEASURE_MS = 10000,
-    BATTERY_LOW_BLINK_MS = 2000,
+    // The status-bar battery turns amber, then red with an alert icon.
+    BATTERY_WARN_PCT = 20,
+    STATUS_BATTERY_X = 279,
     BATTERY_LOW_PCT = 10,
     SCOPE_FRAME_MS = 40,
     SCOPE_STUB_FRAME_MS = 90,
@@ -933,11 +932,6 @@ static uint8_t battery_display_full(void) {
 
 static uint8_t battery_charge_indicator_visible(void) {
     return battery_is_charging();
-}
-
-static uint8_t battery_low_alert(void) {
-    (void)BATTERY_LOW_PCT;
-    return 0;
 }
 
 static void battery_snapshot_store(void) {
@@ -3759,6 +3753,50 @@ static void dmm_draw_pill(int16_t right, uint16_t y, const char *label, uint16_t
     dmm_draw_pill_icon(right, y, 0, label, fill, fg, under, left_out);
 }
 
+// Battery: a filled body with the percentage inside, split in two colours
+// exactly at the fill edge; a small tip, straight left and rounded right.
+// Returns 1 when the cell is critically low (alert icon beside it).
+static uint8_t ui_draw_status_battery(uint8_t pct_value, uint8_t charging) {
+    enum { BX = STATUS_BATTERY_X, BY = 5, BW = 30, BH = 13, BR = 3, TIP_W = 2, TIP_H = 6, TIP_R = 2 };
+    uint8_t full = battery_display_full();
+    uint8_t low = !charging && !full && pct_value <= BATTERY_WARN_PCT;
+    uint8_t critical = low && pct_value <= BATTERY_LOW_PCT;
+    uint16_t level = (charging || full) ? D_GREEN : (critical ? D_RED : (low ? D_AMBER : D_TEXT));
+    // A low cell has hardly any fill to colour, so the empty body and the
+    // number carry the warning (contrast 7.2:1 amber, 5.8:1 red).
+    uint16_t empty = critical ? D_RED_TINT : (low ? D_SETTINGS_TINT : D_TRACK);
+    uint16_t empty_text = critical ? D_RED_TEXT : (low ? D_AMBER : D_TEXT);
+    uint16_t fill = full ? BW : (uint16_t)((uint32_t)(pct_value > 100u ? 100u : pct_value) * BW / 100u);
+    uint16_t tx = BX + BW + 1u;
+    uint16_t ty = BY + (BH - TIP_H) / 2u;
+    char num[4];
+    uint16_t tw;
+    int16_t nx;
+
+    // Tip first, as the right half of a wider rounded shape; the body
+    // then covers its left half and one background column keeps the gap.
+    gfx_round_rect((uint16_t)(tx + TIP_W - 2u * TIP_R), ty, 2u * TIP_R, TIP_H, TIP_R, D_TRACK, D_BG);
+    lcd_rect((uint16_t)(tx - 1u), BY, 1, BH, D_BG);
+    // Body, then the level: the same rounded body in the level colour,
+    // cut off where the fill ends. The number is drawn twice, cut at the
+    // same edge: dark on the fill, light on the empty part.
+    gfx_round_rect(BX, BY, BW, BH, BR, empty, D_BG);
+    if (fill) {
+        gfx_clip(-32768, (int16_t)(BX + fill - 1u));
+        gfx_round_rect(BX, BY, BW, BH, BR, level, D_BG);
+        gfx_clip_reset();
+    }
+    scope_format_u32(num, full ? 100u : pct_value);
+    tw = gfx_text_width(&font_small, num);
+    nx = (int16_t)(BX + (BW - (int16_t)tw) / 2);
+    gfx_clip((int16_t)(BX + fill), 32767);
+    gfx_text(nx, BY, &font_small, num, empty_text, empty);
+    gfx_clip(-32768, (int16_t)(BX + fill - 1u));
+    gfx_text(nx, BY, &font_small, num, D_BG, level);
+    gfx_clip_reset();
+    return critical;
+}
+
 static void ui_draw_status_bar(const char *title, uint16_t dot) {
     uint8_t pct_value = battery_percent();
     int16_t x;
@@ -3767,44 +3805,12 @@ static void ui_draw_status_bar(const char *title, uint16_t dot) {
     gfx_round_rect(8, 8, 6, 6, 3, dot, D_BG);
     gfx_text(19, 5, &font_small, title, D_TEXT, D_BG);
 
-    // Battery: a filled body with the percentage inside, split in two colours
-    // exactly at the fill edge; a small tip, straight left and rounded right.
     {
-        enum { BX = 279, BY = 5, BW = 30, BH = 13, BR = 3, TIP_W = 2, TIP_H = 6, TIP_R = 2 };
-        uint8_t full = battery_display_full();
         uint8_t charging = battery_charge_indicator_visible();
-        uint16_t level = (charging || full) ? D_GREEN : (pct_value <= 10u ? D_RED : (pct_value <= 20u ? D_AMBER : D_TEXT));
-        uint16_t fill = full ? BW : (uint16_t)((uint32_t)(pct_value > 100u ? 100u : pct_value) * BW / 100u);
-        uint16_t tx = BX + BW + 1u;
-        uint16_t ty = BY + (BH - TIP_H) / 2u;
-        char num[4];
-        uint16_t tw;
-        int16_t nx;
-
-        // Tip first, as the right half of a wider rounded shape; the body
-        // then covers its left half and one background column keeps the gap.
-        gfx_round_rect((uint16_t)(tx + TIP_W - 2u * TIP_R), ty, 2u * TIP_R, TIP_H, TIP_R, D_TRACK, D_BG);
-        lcd_rect((uint16_t)(tx - 1u), BY, 1, BH, D_BG);
-        // Body, then the level: the same rounded body in the level colour,
-        // cut off where the fill ends. The number is drawn twice, cut at the
-        // same edge: dark on the fill, light on the empty part.
-        gfx_round_rect(BX, BY, BW, BH, BR, D_TRACK, D_BG);
-        if (fill) {
-            gfx_clip(-32768, (int16_t)(BX + fill - 1u));
-            gfx_round_rect(BX, BY, BW, BH, BR, level, D_BG);
-            gfx_clip_reset();
-        }
-        scope_format_u32(num, full ? 100u : pct_value);
-        tw = gfx_text_width(&font_small, num);
-        nx = (int16_t)(BX + (BW - (int16_t)tw) / 2);
-        gfx_clip((int16_t)(BX + fill), 32767);
-        gfx_text(nx, BY, &font_small, num, D_TEXT, D_TRACK);
-        gfx_clip(-32768, (int16_t)(BX + fill - 1u));
-        gfx_text(nx, BY, &font_small, num, D_BG, level);
-        gfx_clip_reset();
-        x = (int16_t)(BX - 4);
-        if (charging) {
-            dmm_icon((int16_t)(x - 11), 6, ICON_CHARGE_SM, D_GREEN, D_BG);
+        uint8_t critical = ui_draw_status_battery(pct_value, charging);
+        x = (int16_t)(STATUS_BATTERY_X - 4);
+        if (charging || critical) {
+            dmm_icon((int16_t)(x - 11), 6, charging ? ICON_CHARGE_SM : ICON_ALERT_SM, charging ? D_GREEN : D_RED, D_BG);
             x = (int16_t)(x - 15);
         }
     }
@@ -7938,27 +7944,6 @@ static void ui_render_gen_preview_params(void) {
     ui_render_job(UI_RENDER_GEN_PREVIEW_PARAMS);
 }
 
-static uint8_t battery_blink_tick(uint32_t elapsed_ms) {
-    if (!battery_low_alert()) {
-        ui.battery_blink_ms = 0;
-        if (!ui.battery_blink_on) {
-            ui.battery_blink_on = 1;
-            return 1;
-        }
-        return 0;
-    }
-
-    uint32_t next = (uint32_t)ui.battery_blink_ms + elapsed_ms;
-    if (next >= BATTERY_LOW_BLINK_MS) {
-        ui.battery_blink_ms = 0;
-        ui.battery_blink_on ^= 1u;
-        return 1;
-    }
-
-    ui.battery_blink_ms = (uint16_t)next;
-    return 0;
-}
-
 // Leaving the multimeter: gen_stop() silenced the generator on the way in,
 // but the user never asked for that. Restore the output so it does not stay
 // off without any indication. The stock firmware keeps it running throughout.
@@ -11377,7 +11362,6 @@ void ui_tick(uint32_t elapsed_ms) {
         ui.battery_ms = (uint16_t)battery_next;
     }
 
-    battery_changed = (uint8_t)(battery_blink_tick(elapsed_ms) || battery_changed);
 
     fw_update_status(&fw_status);
     uint8_t fw_update_changed = ui_fw_update_overlay_tick(&fw_status, elapsed_ms);
