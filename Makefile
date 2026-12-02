@@ -86,7 +86,7 @@ LDFLAGS := \
 	-Wl,--gc-sections \
 	-Wl,-Map,$(BUILD)/$(PROJECT).map
 
-SRCS := src/startup.c src/board.c src/display.c src/font.c src/dmm.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/hold_confirm.c src/ui_text.c src/settings.c src/fpga.c src/scope.c src/siggen.c src/fw_update.c src/screenshot.c src/w25q.c src/usb_msc.c src/bootloader.c src/ui.c src/main.c src/fft.c src/arb_csv.c src/gfx.c src/ui_fonts.c
+SRCS := src/startup.c src/board.c src/display.c src/font.c src/dmm.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/hold_confirm.c src/ui_text.c src/ui_status.c src/settings.c src/fpga.c src/scope.c src/siggen.c src/fw_update.c src/screenshot.c src/w25q.c src/usb_msc.c src/bootloader.c src/ui.c src/main.c src/fft.c src/arb_csv.c src/gfx.c src/ui_fonts.c
 ifeq ($(HW_TARGET_HW40),1)
 FPGA_IMAGE := src/fpga_bitstream_hw4.c
 else
@@ -101,7 +101,7 @@ HOST_TEST_LINK := -Wl,-dead_strip
 else
 HOST_TEST_LINK := -Wl,--gc-sections -lm
 endif
-HOST_TEST_LINK += src/fpga_clock.c src/scope_timebase.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/hold_confirm.c src/ui_text.c
+HOST_TEST_LINK += src/fpga_clock.c src/scope_timebase.c src/dmm_text.c src/dmm_stats.c src/battery_calc.c src/hold_confirm.c src/ui_text.c src/ui_status.c
 HOST_TEST_BINS := $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloader-hw4 \
                   $(BUILD_ROOT)/tests/bootloader_export-old $(BUILD_ROOT)/tests/bootloader_export-hw4 \
                   $(BUILD_ROOT)/tests/dmm-old $(BUILD_ROOT)/tests/dmm-hw4 \
@@ -235,7 +235,7 @@ $(BUILD_ROOT)/tests/settings $(BUILD_ROOT)/tests/settings-hw4: tests/settings.c 
 	@mkdir -p $(dir $@)
 	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=$(if $(filter %-hw4,$@),1,0) $< $(HOST_TEST_LINK) -o $@
 
-$(BUILD_ROOT)/tests/ui_render-old $(BUILD_ROOT)/tests/ui_render-hw4: tests/ui_render.c tools/host_display.h src/ui.c src/dmm.c src/display.c src/font.c src/gfx.c src/ui_fonts.c src/fft.c
+$(BUILD_ROOT)/tests/ui_render-old $(BUILD_ROOT)/tests/ui_render-hw4: tests/ui_render.c tools/host_display.h src/ui.c src/ui_status.c src/dmm.c src/display.c src/font.c src/gfx.c src/ui_fonts.c src/fft.c
 	@mkdir -p $(dir $@)
 	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=$(if $(filter %-hw4,$@),1,0) $< src/gfx.c src/ui_fonts.c $(HOST_TEST_LINK) -o $@
 
@@ -265,7 +265,7 @@ $(BUILD_ROOT)/tests/w25q-old $(BUILD_ROOT)/tests/w25q-hw4: tests/w25q.c src/w25q
 
 # Render every screen on the host with the firmware's own drawing code:
 # build/preview/*.ppm are the exact 320x240 framebuffers.
-preview: tools/screen_preview.c tools/host_display.h src/ui.c src/dmm.c src/display.c src/gfx.c src/ui_fonts.c
+preview: tools/screen_preview.c tools/host_display.h src/ui.c src/ui_status.c src/dmm.c src/display.c src/gfx.c src/ui_fonts.c
 	@mkdir -p $(BUILD_ROOT)/preview
 	$(CLANG) -std=c11 -O1 -Wall -Wextra -ffunction-sections -fdata-sections -DHW_TARGET_HW40=1 -DSCOPE_UI_SAFE_STUB=0 -DSCREEN_PREVIEW_DIR='"$(BUILD_ROOT)/preview"' $< $(HOST_TEST_LINK) -o $(BUILD_ROOT)/preview/run
 	$(BUILD_ROOT)/preview/run

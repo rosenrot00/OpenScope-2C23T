@@ -20,6 +20,7 @@
 #include "ui_icons.h"
 #include "ui_palette.h"
 #include "ui_text.h"
+#include "ui_status.h"
 #include "arb_csv.h"
 
 #include <stdint.h>
@@ -758,7 +759,6 @@ static void scope_format_delta_time(char out[14]);
 static void scope_format_delta_level(char out[14]);
 static void scope_format_frequency_reading(char out[12], float hz);
 static void scope_text_copy(char *dst, const char *src, uint8_t max_len);
-static uint8_t scope_text_len(const char *text);
 static void scope_step_measure_param(int8_t dir);
 static void scope_toggle_measure_for_channel(uint8_t idx);
 static void scope_toggle_measure_visible(void);
@@ -804,25 +804,6 @@ static uint16_t mode_accent(void) {
         return C_GEN;
     }
     return C_DMM;
-}
-
-static void format_u8_2(uint8_t value, char out[3]) {
-    if (value > 99u) {
-        value = 99u;
-    }
-    out[0] = (char)('0' + value / 10u);
-    out[1] = (char)('0' + value % 10u);
-    out[2] = 0;
-}
-
-static void format_u16_3(uint16_t value, char out[4]) {
-    if (value > 999u) {
-        value = 999u;
-    }
-    out[0] = (char)('0' + value / 100u);
-    out[1] = (char)('0' + (value / 10u) % 10u);
-    out[2] = (char)('0' + value % 10u);
-    out[3] = 0;
 }
 
 static uint32_t gen_freq_unit_multiplier(uint8_t unit) {
@@ -1370,6 +1351,7 @@ static const char *scope_vdiv_chip_label_for_channel(uint8_t idx) {
 }
 
 static void draw_scope_scale_status(uint16_t y, uint16_t bg);
+static void draw_scope_status_scale(void);
 
 static const char *scope_channel_enable_label(void) {
     return scope_ch_enabled[ui.active_ch == 2u ? 1u : 0u] ? "ON" : "OFF";
@@ -1490,7 +1472,6 @@ static void math_menu_step_selected(int8_t dir) {
 // ---------------------------------------------------------------------------
 
 static void scope_pretty_value(const char *in, char *out, uint8_t size);
-static uint8_t editor_dim_digits(const char *digits, uint8_t count);
 static uint16_t scope_tint(uint16_t color, uint16_t under);
 static uint16_t scope_pill_width(const char *label, const char *value);
 static void scope_draw_pill(int16_t x, uint16_t y, const char *label, const char *value,
@@ -3171,6 +3152,7 @@ static void draw_softkeys(void) {
     }
     if (ui.mode == UI_MODE_SCOPE) {
         lcd_rect(0, SCOPE_SOFTKEY_TOP, LCD_WIDTH, LCD_HEIGHT - SCOPE_SOFTKEY_TOP, D_BG);
+        draw_scope_status_scale();
         if (ui.scope_move_mode) {
             draw_scope_move_param_row(UI_PARAM_ROW_X, (uint16_t)(Y_SOFT + 4u));
         } else if (ui.scope_cursor_menu) {
@@ -3759,13 +3741,17 @@ static uint8_t ui_draw_status_battery(uint8_t pct_value, uint8_t charging) {
     return critical;
 }
 
+// Free span of the status bar between the title and the icons, kept by
+// ui_draw_status_bar for strips drawn into it afterwards.
+static int16_t status_free_left, status_free_right;
+
 static void ui_draw_status_bar(const char *title, uint16_t dot) {
     uint8_t pct_value = battery_percent();
     int16_t x;
 
     lcd_rect(0, 0, LCD_WIDTH, DMM_STATUS_H, D_BG);
     gfx_round_rect(8, 8, 6, 6, 3, dot, D_BG);
-    gfx_text(19, 5, &font_small, title, D_TEXT, D_BG);
+    status_free_left = gfx_text(19, 5, &font_small, title, D_TEXT, D_BG);
 
     {
         uint8_t charging = battery_charge_indicator_visible();
@@ -3781,9 +3767,9 @@ static void ui_draw_status_bar(const char *title, uint16_t dot) {
         x = (int16_t)(x - 16);
     }
     if (gen_running || gen_output_applied) {
-        int16_t left;
-        dmm_draw_pill(x, 4, "GEN", D_GEN, D_BG, D_BG, &left);
+        dmm_draw_pill(x, 4, "GEN", D_GEN, D_BG, D_BG, &x);
     }
+    status_free_right = x;
 }
 
 static void dmm_draw_status_bar(void) {
@@ -5082,15 +5068,6 @@ static void scope_text_copy(char *dst, const char *src, uint8_t max_len) {
     dst[i] = 0;
 }
 
-static uint8_t scope_text_len(const char *text) {
-    uint8_t len = 0;
-
-    while (text[len]) {
-        ++len;
-    }
-    return len;
-}
-
 static void scope_format_delta_time(char out[14]) {
     uint8_t x0 = scope_cursor_x[0];
     uint8_t x1 = scope_cursor_x[1];
@@ -5627,13 +5604,37 @@ static void scope_channel_range_text(uint8_t idx, char out[16]) {
     scope_pretty_value(raw, out, 16);
 }
 
+static const char *scope_run_label(void) {
+    if (ui.running && ui.scope_trigger_mode == SCOPE_TRIGGER_FREE) return "FREE";
+    return ui.running ? (scope_slow_roll_active() ? "ROLL" : "RUN") : "HOLD";
+}
+
+// While a key row covers the scale bar, the status bar carries its values.
+static void draw_scope_status_scale(void) {
+    enum { TITLE_GAP_PX = 10, ICONS_GAP_PX = 4 };
+    char text[3][16];
+    ui_status_item_t items[4];
+    uint8_t n = 0;
+
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        if (scope_ch_enabled[ch]) {
+            scope_channel_range_text(ch, text[ch]);
+            items[n++] = (ui_status_item_t){text[ch], ch ? C_CH2 : C_CH1};
+        }
+    }
+    scope_pretty_value(scope_timebase_label(), text[2], sizeof(text[2]));
+    items[n++] = (ui_status_item_t){text[2], D_TEXT};
+    items[n++] = (ui_status_item_t){scope_run_label(), ui.running ? D_GREEN : D_AMBER};
+    ui_status_strip_draw((int16_t)(status_free_left + TITLE_GAP_PX), (int16_t)(status_free_right - ICONS_GAP_PX),
+                         items, n);
+}
+
 // Bottom bar: [CH1 20 mV]   [50 ns] [RUN]   [CH2 20 mV]
 static void draw_scope_scale_status(uint16_t y, uint16_t bg) {
     char ch1[16];
     char ch2[16];
     char tb[16];
-    const char *run = ui.running ? (scope_slow_roll_active() ? "ROLL" : "RUN") : "HOLD";
-    if (ui.running && ui.scope_trigger_mode == SCOPE_TRIGGER_FREE) run = "FREE";
+    const char *run = scope_run_label();
     uint16_t run_color = ui.running ? D_GREEN : D_AMBER;
     uint16_t tb_w;
     uint16_t run_w;
@@ -6939,21 +6940,6 @@ static void draw_gen_output_panel(uint16_t x, uint16_t y, uint16_t w, uint16_t h
     gfx_text((int16_t)(cx - 8u), (int16_t)(cy - 8u), &font_icons, ICON_START_MD, on ? D_BG : D_SUB, on ? D_GREEN : D_TRACK);
     gfx_text_center((int16_t)x, (int16_t)(cy + 28u), w, &font_large, on ? "On" : "Off", on ? D_TEXT : D_SUB, card);
     (void)accent;
-}
-
-// How many leading digits are zeros that carry nothing. The last place is
-// never counted, so a value of zero still shows one solid 0 rather than
-// fading away altogether.
-static uint8_t editor_dim_digits(const char *digits, uint8_t count) {
-    uint8_t dim = 0;
-
-    if (!digits || count < 2u) {
-        return 0;
-    }
-    while (dim < (uint8_t)(count - 1u) && digits[dim] == '0') {
-        ++dim;
-    }
-    return dim;
 }
 
 // Digit-by-digit editors: fixed-width digits; the place being edited sits

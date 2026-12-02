@@ -531,6 +531,46 @@ static void test_held_arrow_does_not_race_through_meter_modes(void) {
     assert(ui.dmm_mode != DMM_MODE_DCV);
 }
 
+// Pixels of one colour in the status bar, and the rightmost column holding one.
+static unsigned status_bar_pixels(uint16_t color, int16_t *rightmost) {
+    unsigned count = 0;
+    *rightmost = -1;
+    for (uint16_t y = 0; y < DMM_STATUS_H; ++y) {
+        for (uint16_t x = 0; x < LCD_WIDTH; ++x) {
+            if (frame_buffer[(uint32_t)y * LCD_WIDTH + x] != color) continue;
+            ++count;
+            if ((int16_t)x > *rightmost) *rightmost = (int16_t)x;
+        }
+    }
+    return count;
+}
+
+// A key row covers the scale bar, so the status bar carries V/div, timebase
+// and RUN meanwhile, dropping values from the right before the icons.
+static void test_scope_status_scale(void) {
+    static const uint16_t widths[] = {33, 33, 29, 22};
+    int16_t right;
+    assert(ui_status_fit_count(widths, 4, 6, 200) == 4);
+    assert(ui_status_fit_count(widths, 4, 6, 107) == 3);
+    assert(ui_status_fit_count(widths, 4, 6, 106) == 2);
+    assert(ui_status_fit_count(widths, 4, 6, 32) == 0);
+
+    ui.mode = UI_MODE_SCOPE;
+    ui.overlay = UI_OVERLAY_NONE;
+    ui.chrome_visible = ui.softkeys_ms = 0;
+    scope_clear_menus();
+    scope_ch_enabled[0] = scope_ch_enabled[1] = 1;
+    test_usb = test_charging = gen_running = 1;
+    render(UI_RENDER_MODE_CONTENT);
+    assert(!status_bar_pixels(C_CH1, &right) && !status_bar_pixels(C_CH2, &right));
+    ui.scope_trigger_menu = 1;
+    render(UI_RENDER_MODE_CONTENT);
+    assert(status_bar_pixels(C_CH1, &right) && right < status_free_right);
+    assert(status_bar_pixels(C_CH2, &right) && right < status_free_right);
+    ui.scope_trigger_menu = 0;
+    test_usb = test_charging = gen_running = 0;
+}
+
 int main(void) {
     test_held_arrow_does_not_race_through_meter_modes();
     test_menu_back_to_same_tool_keeps_state();
@@ -547,6 +587,7 @@ int main(void) {
     test_dense_trace();
     test_roll_damage();
     test_scope_measure_softkey_layout();
+    test_scope_status_scale();
     printf("UI rendering: bars, headers, trigger, roll pixel equivalence and dirty coverage passed (HW4=%d)\n", HW_TARGET_HW40);
     return 0;
 }

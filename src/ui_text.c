@@ -57,3 +57,43 @@ void scope_format_u32(char *out, uint32_t value) {
     }
     out[j] = 0;
 }
+
+uint8_t scope_text_len(const char *text) {
+    uint8_t len = 0;
+
+    while (text[len]) {
+        ++len;
+    }
+    return len;
+}
+
+void format_u8_2(uint8_t value, char out[3]) {
+    if (value > 99u) {
+        value = 99u;
+    }
+    out[0] = (char)('0' + value / 10u);
+    out[1] = (char)('0' + value % 10u);
+    out[2] = 0;
+}
+
+void format_u16_3(uint16_t value, char out[4]) {
+    if (value > 999u) {
+        value = 999u;
+    }
+    out[0] = (char)('0' + value / 100u);
+    out[1] = (char)('0' + (value / 10u) % 10u);
+    out[2] = (char)('0' + value % 10u);
+    out[3] = 0;
+}
+
+uint8_t editor_dim_digits(const char *digits, uint8_t count) {
+    uint8_t dim = 0;
+
+    if (!digits || count < 2u) {
+        return 0;
+    }
+    while (dim < (uint8_t)(count - 1u) && digits[dim] == '0') {
+        ++dim;
+    }
+    return dim;
+}

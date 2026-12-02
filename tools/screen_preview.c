@@ -137,6 +137,19 @@ static void shoot_battery_warnings(void) {
     batt_pct = 87;
 }
 
+// The measure row, then the trigger row on HOLD with every status-bar icon
+// shown (USB, charging, GEN), where the status-bar scale has the least room.
+static void shoot_scope_row_scenes(void) {
+    ui.scope_measure_menu = 1; ui.scope_measure_menu_sel = SCOPE_MEASURE_MENU_VALUE;
+    scope_shot("scope-row-measure");
+    ui.scope_measure_menu = 0;
+    ui.scope_trigger_menu = 1; ui.scope_param = scope_trigger_param_order[1];
+    charging = 1; gen_running = 1; ui.running = 0;
+    scope_shot("scope-row-trigger-status-icons");
+    charging = 0; gen_running = 0; ui.running = 1;
+    ui.scope_trigger_menu = 0;
+}
+
 int main(void) {
     host_display_begin_render();
     // ---- Multimeter: every state the reading card can be in ----
@@ -292,9 +305,7 @@ int main(void) {
     ui.scope_trigger_menu = 1; ui.scope_param = scope_trigger_param_order[1];
     scope_shot("scope-row-trigger");
     ui.scope_trigger_menu = 0;
-    ui.scope_measure_menu = 1; ui.scope_measure_menu_sel = SCOPE_MEASURE_MENU_VALUE;
-    scope_shot("scope-row-measure");
-    ui.scope_measure_menu = 0;
+    shoot_scope_row_scenes();
 
     // Analytical / Math menu, FFT view, Bode menu and plot.
     ui_math_menu_visible = 1; scope_math_selected = 0; scope_fft_src = 1;
