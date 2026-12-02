@@ -112,7 +112,8 @@ HOST_TEST_BINS := $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloa
                   $(BUILD_ROOT)/tests/gfx $(BUILD_ROOT)/tests/lcd-roll $(BUILD_ROOT)/tests/lcd-quiet $(BUILD_ROOT)/tests/runtime-timing $(BUILD_ROOT)/tests/runtime-timing-hw4 \
                   $(BUILD_ROOT)/tests/keys-old $(BUILD_ROOT)/tests/keys-hw4 \
                   $(BUILD_ROOT)/tests/fw_update-old $(BUILD_ROOT)/tests/fw_update-hw4 \
-                  $(BUILD_ROOT)/tests/w25q-old $(BUILD_ROOT)/tests/w25q-hw4
+                  $(BUILD_ROOT)/tests/w25q-old $(BUILD_ROOT)/tests/w25q-hw4 \
+                  $(BUILD_ROOT)/tests/arb_csv
 
 $(HOST_TEST_BINS): src/fpga_clock.c src/fpga_clock.h src/scope.h src/scope_timebase.h src/scope_timebase.c
 $(BUILD)/scope.o $(BUILD)/ui.o $(BUILD)/scope_timebase.o: src/scope_timebase.h
@@ -170,6 +171,7 @@ test: $(HOST_TEST_BINS) $(BUILD_ROOT)/tests/ring-trigger $(BUILD_ROOT)/tests/fpg
 	$(BUILD_ROOT)/tests/keys-hw4
 	$(BUILD_ROOT)/tests/w25q-old
 	$(BUILD_ROOT)/tests/w25q-hw4
+	$(BUILD_ROOT)/tests/arb_csv
 
 $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloader-hw4: tests/bootloader.c src/bootloader.c src/bootloader.h src/app_config.h
 	@mkdir -p $(dir $@)
@@ -208,6 +210,10 @@ $(BUILD_ROOT)/tests/%-hw4: tests/%.c src/ui.c src/settings.h src/fft.h src/gfx.c
 	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=1 $< src/gfx.c src/ui_fonts.c $(HOST_TEST_LINK) -o $@
 
 $(BUILD_ROOT)/tests/fft: tests/fft.c src/fft.c src/fft.h
+	@mkdir -p $(dir $@)
+	$(CLANG) $(HOST_TEST_FLAGS) $< $(HOST_TEST_LINK) -o $@
+
+$(BUILD_ROOT)/tests/arb_csv: tests/arb_csv.c src/arb_csv.c src/arb_csv.h src/usb_msc.h src/w25q.h
 	@mkdir -p $(dir $@)
 	$(CLANG) $(HOST_TEST_FLAGS) $< $(HOST_TEST_LINK) -o $@
 

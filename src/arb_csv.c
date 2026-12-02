@@ -5,6 +5,29 @@
 #include <stdint.h>
 
 #define SECTOR_SIZE 4096u
+// The FAT type follows from the data cluster count alone (as in usb_msc.c):
+// a host formats the small drive with 4096-byte sectors as FAT12.
+#define FAT12_MAX_CLUSTERS 4085u  // fewer clusters than this: FAT12
+#define FAT16_MAX_CLUSTERS 65525u // fewer clusters than this: FAT16
+#define FAT12_ENTRY_MASK 0x0FFFu
+#define FAT32_ENTRY_MASK 0x0FFFFFFFu
+#define FAT_CHAIN_END 0xFFFFFFFFu
+#define FIRST_DATA_CLUSTER 2u
+#define DIR_ENTRY_SIZE 32u
+#define DIR_ATTR_OFFSET 11u
+#define DIR_END_MARKER 0x00u
+#define DIR_DELETED_MARKER 0xE5u
+#define ATTR_HIDDEN 0x02u
+#define ATTR_SYSTEM 0x04u
+#define ATTR_VOLUME_ID 0x08u // also set in every long-name entry
+#define ATTR_DIRECTORY 0x10u
+#define ATTR_NOT_WAVEFORM (ATTR_HIDDEN | ATTR_SYSTEM | ATTR_VOLUME_ID | ATTR_DIRECTORY)
+
+enum fat_type {
+    FAT_TYPE_12 = 12,
+    FAT_TYPE_16 = 16,
+    FAT_TYPE_32 = 32,
+};
 
 struct arb_file {
     char name[ARB_FILENAME_LEN];
@@ -26,7 +49,9 @@ static uint8_t  fat_count;
 static uint32_t fat_size;
 static uint32_t root_cluster;
 static uint16_t root_entries;
-static uint8_t  is_fat32;
+static uint8_t  fat_type;
+static uint32_t cluster_count;
+static uint32_t cluster_bytes;
 
 static uint8_t read_sector(uint32_t addr) {
     return w25q_read(addr, sector_buf, SECTOR_SIZE);
@@ -39,6 +64,24 @@ static uint16_t get_le16(const uint8_t *p) {
 static uint32_t get_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8u) |
            ((uint32_t)p[2] << 16u) | ((uint32_t)p[3] << 24u);
+}
+
+static uint8_t detect_fat_type(uint32_t total_sec) {
+    uint32_t root_sec = ((uint32_t)root_entries * DIR_ENTRY_SIZE + bytes_per_sec - 1u) /
+                        bytes_per_sec;
+    uint32_t meta_sec = reserved_sec + (uint32_t)fat_count * fat_size + root_sec;
+
+    if (meta_sec >= total_sec) {
+        return 0;
+    }
+    cluster_count = (total_sec - meta_sec) / sec_per_cluster;
+    if (cluster_count < FIRST_DATA_CLUSTER) {
+        return 0;
+    }
+    fat_type = cluster_count < FAT12_MAX_CLUSTERS ? FAT_TYPE_12 :
+               (cluster_count < FAT16_MAX_CLUSTERS ? FAT_TYPE_16 : FAT_TYPE_32);
+    cluster_bytes = (uint32_t)sec_per_cluster * bytes_per_sec;
+    return 1;
 }
 
 static uint8_t parse_bpb(void) {
@@ -63,24 +106,22 @@ static uint8_t parse_bpb(void) {
     }
     root_entries = get_le16(&sector_buf[17]);
 
-    uint16_t fat_size_16 = get_le16(&sector_buf[22]);
     uint32_t total_sec = get_le16(&sector_buf[19]);
     if (total_sec == 0) {
         total_sec = get_le32(&sector_buf[32]);
     }
-    if (total_sec == 0) {
+    fat_size = get_le16(&sector_buf[22]);
+    if (fat_size == 0) {
+        fat_size = get_le32(&sector_buf[36]);
+    }
+    if (total_sec == 0 || fat_size == 0 || !detect_fat_type(total_sec)) {
         return 0;
     }
 
-    fat_size = fat_size_16;
     root_cluster = 0;
-    is_fat32 = 0;
-
-    if (fat_size_16 == 0) {
-        is_fat32 = 1;
-        fat_size = get_le32(&sector_buf[36]);
+    if (fat_type == FAT_TYPE_32) {
         root_cluster = get_le32(&sector_buf[44]);
-        if (fat_size == 0 || root_cluster == 0) {
+        if (root_cluster == 0) {
             return 0;
         }
     }
@@ -108,7 +149,7 @@ static uint8_t mount(void) {
 }
 
 static uint32_t first_data_sector(void) {
-    if (is_fat32) {
+    if (fat_type == FAT_TYPE_32) {
         return reserved_sec + (uint32_t)fat_count * fat_size;
     }
     return reserved_sec + (uint32_t)fat_count * fat_size +
@@ -116,7 +157,7 @@ static uint32_t first_data_sector(void) {
 }
 
 static uint32_t cluster_to_addr(uint32_t cluster) {
-    if (cluster < 2) {
+    if (cluster < FIRST_DATA_CLUSTER || cluster >= cluster_count + FIRST_DATA_CLUSTER) {
         return 0;
     }
     uint32_t fds = first_data_sector();
@@ -124,33 +165,37 @@ static uint32_t cluster_to_addr(uint32_t cluster) {
     return partition_addr + sec * (uint32_t)bytes_per_sec;
 }
 
+static uint32_t fat_entry_offset(uint32_t cluster) {
+    if (fat_type == FAT_TYPE_32) {
+        return cluster * 4u;
+    }
+    if (fat_type == FAT_TYPE_16) {
+        return cluster * 2u;
+    }
+    return cluster + cluster / 2u; // FAT12: 1.5 bytes per entry
+}
+
+// Reads the entry bytes directly: a FAT12 entry can straddle a sector boundary.
 static uint32_t read_fat_entry(uint32_t cluster) {
-    uint32_t byte_off;
-    uint32_t fat_sec;
-    uint32_t off;
+    uint32_t addr = partition_addr + (uint32_t)reserved_sec * bytes_per_sec +
+                    fat_entry_offset(cluster);
+    uint8_t raw[4];
+    uint32_t entry;
 
-    if (is_fat32) {
-        byte_off = cluster * 4u;
+    if (!w25q_read(addr, raw, fat_type == FAT_TYPE_32 ? 4u : 2u)) {
+        return FAT_CHAIN_END;
+    }
+    if (fat_type == FAT_TYPE_32) {
+        entry = get_le32(raw) & FAT32_ENTRY_MASK;
+    } else if (fat_type == FAT_TYPE_16) {
+        entry = get_le16(raw);
     } else {
-        byte_off = cluster * 2u;
+        entry = (cluster & 1u) ? (uint32_t)(get_le16(raw) >> 4u) : get_le16(raw) & FAT12_ENTRY_MASK;
     }
-    fat_sec = reserved_sec + byte_off / (uint32_t)bytes_per_sec;
-    off = byte_off % (uint32_t)bytes_per_sec;
-
-    if (!read_sector(partition_addr + fat_sec * (uint32_t)bytes_per_sec)) {
-        return 0xFFFFFFFF;
-    }
-
-    if (is_fat32) {
-        uint32_t entry = get_le32(&sector_buf[off]) & 0x0FFFFFFFu;
-        if (entry >= 0x0FFFFFF8u) {
-            return 0xFFFFFFFF;
-        }
-        return entry;
-    }
-    uint16_t entry = get_le16(&sector_buf[off]);
-    if (entry >= 0xFFF8u) {
-        return 0xFFFFFFFF;
+    // End-of-chain and bad-cluster marks lie above the last cluster of every
+    // FAT type, so one range check ends the chain for them and for garbage.
+    if (entry < FIRST_DATA_CLUSTER || entry >= cluster_count + FIRST_DATA_CLUSTER) {
+        return FAT_CHAIN_END;
     }
     return entry;
 }
@@ -187,36 +232,52 @@ static void dir_name_short(const uint8_t *entry, char *out, uint8_t max_len) {
     }
 }
 
+// Hidden, system and directory entries, volume labels and long-name parts are
+// never waveforms, nor are names starting with '_' or '.': macOS stores its
+// AppleDouble companion "._sine.csv" under the short name "_SINE~1.CSV".
+static uint8_t is_waveform_entry(const uint8_t *entry) {
+    if (entry[0] == DIR_DELETED_MARKER || entry[0] == '_' || entry[0] == '.') {
+        return 0;
+    }
+    if (entry[DIR_ATTR_OFFSET] & ATTR_NOT_WAVEFORM) {
+        return 0;
+    }
+    return is_csv_ext(entry);
+}
+
+// Adds the waveform entries of the directory sector in sector_buf to files[]
+// and returns the new file count.
+static uint8_t collect_csv_entries(uint8_t found) {
+    for (uint16_t i = 0; i < bytes_per_sec && found < ARB_MAX_FILES; i += DIR_ENTRY_SIZE) {
+        const uint8_t *entry = &sector_buf[i];
+        if (entry[0] == DIR_END_MARKER) break;
+        if (!is_waveform_entry(entry)) continue;
+
+        dir_name_short(entry, files[found].name, ARB_FILENAME_LEN);
+        files[found].start_cluster = get_le16(&entry[26]);
+        if (fat_type == FAT_TYPE_32) {
+            files[found].start_cluster |= (uint32_t)get_le16(&entry[20]) << 16u;
+        }
+        files[found].file_size = get_le32(&entry[28]);
+        files[found].sample_count = 0;
+        ++found;
+    }
+    return found;
+}
+
 static uint8_t scan_root(void) {
     uint8_t found = 0;
 
-    if (is_fat32) {
+    if (fat_type == FAT_TYPE_32) {
         uint32_t cluster = root_cluster;
+        uint32_t hops = 0;
 
-        while (cluster != 0xFFFFFFFF && found < ARB_MAX_FILES) {
+        // A chain longer than the volume has clusters is a cycle in a damaged FAT.
+        while (cluster != FAT_CHAIN_END && found < ARB_MAX_FILES && hops++ < cluster_count) {
             uint32_t dir_addr = cluster_to_addr(cluster);
-            if (dir_addr == 0) break;
+            if (dir_addr == 0 || !read_sector(dir_addr)) break;
 
-            if (!read_sector(dir_addr)) break;
-
-            for (uint16_t i = 0; i < bytes_per_sec && found < ARB_MAX_FILES; i += 32u) {
-                uint8_t first_byte = sector_buf[i];
-                if (first_byte == 0x00) break;
-                if (first_byte == 0xE5) continue;
-                if (sector_buf[i + 11] & 0x08u) continue;
-
-                if (is_csv_ext(&sector_buf[i])) {
-                    dir_name_short(&sector_buf[i], files[found].name, ARB_FILENAME_LEN);
-                    files[found].start_cluster = get_le16(&sector_buf[i + 26]);
-                    if (is_fat32) {
-                        files[found].start_cluster |= (uint32_t)get_le16(&sector_buf[i + 20]) << 16u;
-                    }
-                    files[found].file_size = get_le32(&sector_buf[i + 28]);
-                    files[found].sample_count = 0;
-                    ++found;
-                }
-            }
-
+            found = collect_csv_entries(found);
             cluster = read_fat_entry(cluster);
         }
         file_count = found;
@@ -230,21 +291,7 @@ static uint8_t scan_root(void) {
 
     for (uint16_t sec = 0; sec < root_sectors && found < ARB_MAX_FILES; ++sec) {
         if (!read_sector(root_addr + (uint32_t)sec * (uint32_t)bytes_per_sec)) break;
-
-        for (uint16_t i = 0; i < bytes_per_sec && found < ARB_MAX_FILES; i += 32u) {
-            uint8_t first_byte = sector_buf[i];
-            if (first_byte == 0x00) break;
-            if (first_byte == 0xE5) continue;
-            if (sector_buf[i + 11] & 0x08u) continue;
-
-            if (is_csv_ext(&sector_buf[i])) {
-                dir_name_short(&sector_buf[i], files[found].name, ARB_FILENAME_LEN);
-                files[found].start_cluster = get_le16(&sector_buf[i + 26]);
-                files[found].file_size = get_le32(&sector_buf[i + 28]);
-                files[found].sample_count = 0;
-                ++found;
-            }
-        }
+        found = collect_csv_entries(found);
     }
     file_count = found;
     return found > 0 ? 1u : 0u;
@@ -257,15 +304,15 @@ static uint16_t stream_csv_values(uint32_t start_cluster, uint32_t file_size,
     uint16_t parsed = 0;
     uint16_t partial = 0;
     uint8_t in_val = 0;
+    uint32_t hops = 0; // guards against a cyclic chain, see scan_root()
 
-    while (cluster != 0xFFFFFFFF && bytes_left > 0 && parsed < max) {
+    while (cluster != FAT_CHAIN_END && bytes_left > 0 && parsed < max && hops++ < cluster_count) {
         uint32_t addr = cluster_to_addr(cluster);
         if (addr == 0) break;
 
-        uint16_t cluster_size = (uint16_t)((uint32_t)sec_per_cluster * (uint32_t)bytes_per_sec);
         uint32_t off = 0;
 
-        while (off < cluster_size && bytes_left > 0 && parsed < max) {
+        while (off < cluster_bytes && bytes_left > 0 && parsed < max) {
             uint16_t sector_bytes = bytes_per_sec;
             if ((uint32_t)sector_bytes > bytes_left) {
                 sector_bytes = (uint16_t)bytes_left;
