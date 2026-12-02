@@ -178,7 +178,10 @@ To flash the firmware with the built-in bootloader:
 7. Wait until the copy has finished and the device has flashed the firmware.
 8. Restart the device.
 
-**macOS:** copying the file in Finder or with `cp` usually does nothing and the screen stays at `BootLoader 0%`. The bootloader only accepts data written after the file's directory entry, and macOS writes them the other way round. With the device in bootloader mode, run `sudo tools/iap_flash_mac.sh <file>.bin` instead; it writes the sectors in the order the bootloader expects. The script has only been tested on HW4.0 with the `-HW4.0-08007000.bin` image; it uses that bootloader's fixed disk layout and refuses to write if it finds no matching drive. Later in-app updates are not affected.
+**macOS, HW4.0 only:** If Finder leaves the bootloader at `0%`, the HW4 IAP helper writes the directory entry before the image, in the order the bootloader expects.
+First run `python3 tools/iap_flash_mac.py --check-image <file>.bin`. This checks the image contents, not its name, without opening a disk.
+Only if your device is **HW4.0** (stock firmware 2.1.0), enter the bootloader and run `sudo python3 -I tools/iap_flash_mac.py --hw4 <file>.bin`.
+The helper requires one matching external USB disk with the stock FAT layout, the `FNIRSI IAP` label and `Ready.TXT`. These checks identify the bootloader volume, not the board revision. Wait for **Success** on the device before restarting. Do not use this helper for older hardware or for normal in-app updates.
 
 The bootloader is not modified by this firmware. If the application firmware does not boot, you should still be able to enter bootloader mode again with `MENU` + power and flash another firmware file. In normal use this means there is no permanent brick risk from flashing the application firmware.
 

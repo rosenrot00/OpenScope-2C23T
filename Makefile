@@ -135,6 +135,7 @@ $(BUILD_ROOT)/tests/fpga-unpack: tests/fpga_unpack.c src/fpga_bitstream.h
 
 test: $(HOST_TEST_BINS) $(BUILD_ROOT)/tests/ring-trigger $(BUILD_ROOT)/tests/fpga-unpack
 	python3 tests/flash_layout.py
+	python3 tests/iap_flash_mac.py
 	python3 tests/fpga_pack.py $(BUILD_ROOT)/tests/fpga-unpack
 	python3 tests/ring_fabric.py
 	$(BUILD_ROOT)/tests/ring-trigger
