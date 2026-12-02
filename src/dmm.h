@@ -29,8 +29,10 @@ void dmm_pause(void);
 void dmm_hw4_set_mode_gate(uint8_t active);
 void dmm_reenter(uint8_t mode_index);
 void dmm_set_mode(uint8_t mode_index);
-uint8_t dmm_poll(void);
-void dmm_tick(uint32_t elapsed_ms);
+typedef enum { DMM_FRAME_NONE, DMM_FRAME_REPEAT, DMM_FRAME_CHANGED } dmm_frame_result_t;
+dmm_frame_result_t dmm_poll(void);
+// Returns 1 when the reading on screen has just gone stale and must be redrawn.
+uint8_t dmm_tick(uint32_t elapsed_ms);
 uint8_t dmm_has_reading(void);
 uint8_t dmm_value_is_numeric(void);
 int32_t dmm_value_milli_units(void);

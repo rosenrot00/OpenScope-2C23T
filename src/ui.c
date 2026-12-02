@@ -2,6 +2,8 @@
 
 #include "board.h"
 #include "dmm.h"
+#include "dmm_stats.h"
+#include "dmm_text.h"
 #include "display.h"
 #include "fw_update.h"
 #include "hw.h"
@@ -202,10 +204,7 @@ typedef struct {
     uint8_t decimals;
     uint8_t zero_count;
     uint8_t zero_idle;
-    uint16_t count;
-    int32_t min_value;
-    int32_t avg_value;
-    int32_t max_value;
+    dmm_running_t run;
     char unit[6];
 } dmm_stats_t;
 
@@ -3395,7 +3394,7 @@ static void format_low_current_value(const char *text, char out[10]) {
 
 static void dmm_stats_reset(void) {
     dmm_stats.valid = 0;
-    dmm_stats.count = 0;
+    dmm_stats.run.count = 0;
     dmm_stats.zero_count = 0;
     dmm_stats.zero_idle = 0;
 }
@@ -3411,54 +3410,12 @@ static uint8_t dmm_stats_near_zero(int32_t value) {
     return value <= 5;
 }
 
-static uint8_t parse_fixed_decimal(const char *text, uint8_t decimals, int32_t *out) {
-    uint8_t negative = 0;
-    uint8_t seen_dot = 0;
-    uint8_t digits = 0;
-    uint8_t frac_digits = 0;
-    int32_t value = 0;
-
-    if (*text == '-') {
-        negative = 1;
-        ++text;
-    }
-
-    while (*text) {
-        if (*text >= '0' && *text <= '9') {
-            ++digits;
-            if (!seen_dot) {
-                value = value * 10 + (int32_t)(*text - '0');
-            } else if (frac_digits < decimals) {
-                value = value * 10 + (int32_t)(*text - '0');
-                ++frac_digits;
-            }
-        } else if (*text == '.' && !seen_dot) {
-            seen_dot = 1;
-        } else {
-            return 0;
-        }
-        ++text;
-    }
-
-    if (!digits) {
-        return 0;
-    }
-    while (frac_digits < decimals) {
-        value *= 10;
-        ++frac_digits;
-    }
-
-    *out = negative ? -value : value;
-    return 1;
-}
-
 static const char *dmm_display_value(void);
 static const char *dmm_display_unit(void);
 
 static void dmm_stats_update(void) {
     const char *unit;
     int32_t sample;
-    int32_t delta;
     uint8_t decimals;
     uint8_t near_zero;
 
@@ -3484,13 +3441,13 @@ static void dmm_stats_update(void) {
         }
         if (dmm_stats.zero_count >= DMM_STATS_ZERO_RESET_SAMPLES) {
             dmm_stats.valid = 0;
-            dmm_stats.count = 0;
+            dmm_stats.run.count = 0;
             dmm_stats.zero_idle = 1;
             dmm_stats.zero_count = DMM_STATS_ZERO_RESET_SAMPLES;
         }
     } else if (dmm_stats.zero_idle) {
         dmm_stats.valid = 0;
-        dmm_stats.count = 0;
+        dmm_stats.run.count = 0;
         dmm_stats.zero_idle = 0;
         dmm_stats.zero_count = 0;
     } else {
@@ -3504,10 +3461,7 @@ static void dmm_stats_update(void) {
         dmm_stats.valid = 1;
         dmm_stats.mode = ui.dmm_mode;
         dmm_stats.decimals = decimals;
-        dmm_stats.count = 1;
-        dmm_stats.min_value = sample;
-        dmm_stats.avg_value = sample;
-        dmm_stats.max_value = sample;
+        dmm_running_start(&dmm_stats.run, sample);
         ui_text_copy(dmm_stats.unit, unit, sizeof(dmm_stats.unit));
         if (!near_zero) {
             dmm_stats.zero_idle = 0;
@@ -3515,18 +3469,7 @@ static void dmm_stats_update(void) {
         return;
     }
 
-    if (sample < dmm_stats.min_value) {
-        dmm_stats.min_value = sample;
-    }
-    if (sample > dmm_stats.max_value) {
-        dmm_stats.max_value = sample;
-    }
-
-    if (dmm_stats.count < 60000u) {
-        ++dmm_stats.count;
-    }
-    delta = (int32_t)(sample - dmm_stats.avg_value);
-    dmm_stats.avg_value = (int32_t)(dmm_stats.avg_value + delta / (int32_t)dmm_stats.count);
+    dmm_running_add(&dmm_stats.run, sample);
 }
 
 static uint8_t dmm_live_open_display(void) {
@@ -3936,11 +3879,17 @@ static int16_t dmm_draw_tag_left(int16_t x, uint16_t y, const char *icon, const 
     return (int16_t)(x + (int16_t)w);
 }
 
+// In AUTO the title names what the meter detected, once it reports a reading.
+static const char *dmm_card_title(void) {
+    if (ui.dmm_mode != DMM_MODE_AUTO || !dmm_has_reading()) return dmm_mode_names[ui.dmm_mode];
+    return dmm_auto_title(dmm_unit_text(), dmm_value_text());
+}
+
 static void dmm_draw_card_header(uint16_t card_color, uint16_t title_color, uint8_t warning) {
     int16_t right = (int16_t)(DMM_X + DMM_W - 12);
     int16_t title_end;
 
-    title_end = gfx_text(DMM_IN_X, DMM_CARD_Y + 7, &font_medium, dmm_mode_names[ui.dmm_mode], title_color, card_color);
+    title_end = gfx_text(DMM_IN_X, DMM_CARD_Y + 7, &font_medium, dmm_card_title(), title_color, card_color);
 
     if (dmm_hold_active) {
         dmm_draw_pill_icon(right, DMM_CARD_Y + 8, ICON_PAUSE_SM, "HOLD", D_AMBER, D_BG, card_color, &right);
@@ -4021,7 +3970,7 @@ static void dmm_draw_bar(const char *value, const char *unit, uint16_t card_colo
     }
     mag = v < 0 ? -v : v;
 
-    if (dmm_rel_active && !dmm_hold_active) {
+    if (dmm_rel_active) {
         uint16_t half = DMM_IN_W / 2u;
         uint16_t len = dmm_bar_length((uint32_t)mag, (uint32_t)fs, half);
         if (len) {
@@ -4077,7 +4026,7 @@ static void dmm_draw_reading_card(void) {
     dmm_draw_card_header(card, D_SUB, warning);
 
     // A relative reading is a difference: show its sign either way.
-    if (dmm_rel_active && !dmm_hold_active && dmm_text_is_number(value) && value[0] != '-') {
+    if (dmm_rel_active && dmm_text_is_number(value) && value[0] != '-') {
         signed_value[0] = '+';
         signed_value[1] = 0;
         ui_text_append(signed_value, value, sizeof(signed_value));
@@ -4085,7 +4034,7 @@ static void dmm_draw_reading_card(void) {
     }
     // ...and with the meter's own precision, not the four decimals of the
     // fixed-point difference.
-    if (dmm_rel_active && !dmm_hold_active && dmm_text_is_number(value)) {
+    if (dmm_rel_active && dmm_text_is_number(value)) {
         uint8_t keep = dmm_text_decimals(dmm_rel_ref_value);
         uint8_t has = dmm_text_decimals(value);
         if (value != signed_value) {
@@ -4146,11 +4095,11 @@ static void dmm_draw_stats(void) {
         gfx_round_rect(x, DMM_STATS_Y, 98, DMM_STATS_H, 10, D_CARD, D_BG);
         gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 4, &font_small, labels[i], D_MUTED, D_CARD);
         if (valid) {
-            int32_t v = i == 0u ? dmm_stats.min_value : (i == 1u ? dmm_stats.avg_value : dmm_stats.max_value);
+            int32_t v = i == 0u ? dmm_stats.run.min : (i == 1u ? dmm_running_mean(&dmm_stats.run) : dmm_stats.run.max);
             dmm_format_fixed(v, dmm_stats.decimals, shown, 0, text);
             gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, text, D_TEXT, D_CARD);
         } else {
-            gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, "\xE2\x80\x94", D_MUTED, D_CARD);
+            gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, "--", D_MUTED, D_CARD);
         }
     }
 }
@@ -8700,26 +8649,26 @@ static uint8_t dmm_has_real_numeric_reading(void) {
     return dmm_reading_is_real() && dmm_has_reading() && dmm_value_is_numeric();
 }
 
+// HOLD leaves MIN/AVG/MAX alone: dmm_stats_update() pauses while held and
+// they carry on afterwards. Only a mode or REL change starts them afresh.
 static void dmm_toggle_hold(void) {
     if (dmm_hold_active) {
         dmm_hold_active = 0;
-        dmm_stats_reset();
         return;
     }
     if (!dmm_hold_supported() || !dmm_has_real_numeric_reading()) {
         return;
     }
 
-    ui_text_copy(dmm_hold_value, dmm_live_display_value(), sizeof(dmm_hold_value));
+    ui_text_copy(dmm_hold_value, dmm_display_value(), sizeof(dmm_hold_value)); // as shown, REL included
     dmm_hold_range_decimals = dmm_text_decimals(dmm_value_text());
-    ui_text_copy(dmm_hold_unit, dmm_live_display_unit(), sizeof(dmm_hold_unit));
+    ui_text_copy(dmm_hold_unit, dmm_display_unit(), sizeof(dmm_hold_unit));
     dmm_hold_active = 1;
-    dmm_stats_reset();
 }
 
 static void dmm_toggle_relative(void) {
     if (dmm_rel_active) {
-        dmm_rel_active = 0;
+        dmm_rel_active = dmm_hold_active = 0; // a value held in REL is a difference
         dmm_stats_reset();
         return;
     }
@@ -9985,6 +9934,7 @@ static uint8_t gen_adjust_current_value(int8_t dir, uint8_t repeat) {
 static void adjust_current(int8_t dir, uint8_t repeat) {
     if (ui.mode == UI_MODE_DMM) {
         uint8_t group = dmm_mode_group(ui.dmm_mode, 0);
+        if (repeat) return; // see ui_handle_horizontal_key
         dmm_step_group(group < DMM_GROUP_COUNT ? group : DMM_GROUP_VOLTAGE, dir);
     } else if (ui.mode == UI_MODE_SCOPE) {
         (void)repeat;
@@ -10112,8 +10062,9 @@ static void ui_render_gen_adjust_result(uint8_t render) {
     }
 }
 
-static void ui_handle_horizontal_key(int8_t dir) {
+static void ui_handle_horizontal_key(int8_t dir, uint8_t repeat) {
     if (ui.mode == UI_MODE_DMM) {
+        if (repeat) return; // a held arrow must not race through the meter modes
         dmm_step_all_modes(dir);
         ui_render_local_change();
     } else if (ui.mode == UI_MODE_SCOPE) {
@@ -10847,11 +10798,11 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
     }
 
     if (events & KEY_RIGHT) {
-        ui_handle_horizontal_key(1);
+        ui_handle_horizontal_key(1, (events & KEY_REPEAT) != 0);
         return;
     }
     if (events & KEY_LEFT) {
-        ui_handle_horizontal_key(-1);
+        ui_handle_horizontal_key(-1, (events & KEY_REPEAT) != 0);
         return;
     }
     if (events & KEY_MOVE) {
@@ -11065,12 +11016,17 @@ void ui_handle_keys(uint32_t events) {
     ui_dispatch_keys(events, 1);
 }
 
-void ui_dmm_measurement_updated(void) {
-    if (ui.mode == UI_MODE_DMM) {
-        dmm_stats_update();
-        if (ui.overlay != UI_OVERLAY_NONE) {
-            return;
-        }
+static uint8_t dmm_accumulate_reading(uint8_t changed) {
+    uint8_t valid = dmm_stats.valid;
+    int32_t min = dmm_stats.run.min, max = dmm_stats.run.max;
+    int32_t avg = dmm_running_mean(&dmm_stats.run);
+    dmm_stats_update();
+    return changed || valid != dmm_stats.valid || (dmm_stats.valid &&
+        (min != dmm_stats.run.min || max != dmm_stats.run.max || avg != dmm_running_mean(&dmm_stats.run)));
+}
+
+void ui_dmm_measurement_updated(uint8_t changed) {
+    if (ui.mode == UI_MODE_DMM && dmm_accumulate_reading(changed) && ui.overlay == UI_OVERLAY_NONE) {
         ui_render_dmm_reading();
     }
 }

@@ -11,6 +11,13 @@ static uint32_t cfg, misc1, misc3;
 #define RCC_CFGR2 misc1
 #define RCC_MISC3 misc3
 
+// Mode commands go out through USART3: always ready (TXE, bit 7), last byte kept.
+static uint32_t usart_sts = 1u << 7, usart_dt;
+#undef USART_STS
+#undef USART_DT
+#define USART_STS(base) usart_sts
+#define USART_DT(base) usart_dt
+
 // Test the real decoder without Cortex-M interrupt instructions or MMIO calls.
 #define __asm__
 #define volatile(...)
@@ -424,7 +431,7 @@ static void test_selected_temperature_scale(void) {
     ui.overlay = UI_OVERLAY_NONE;
     dmm_hold_active = 1;
     dmm_step_group(DMM_GROUP_SENSE, 1);
-    assert(!dmm_hold_active && dmm_stats.count == 1);
+    assert(!dmm_hold_active && dmm_stats.run.count == 1);
     assert(!strcmp(dmm_display_value(), "74.8"));
     assert(!strcmp(dmm_display_unit(), "~F"));
     assert(!strcmp(dmm_value_text(), "23.8")); // The decoder retains the wire value.
@@ -465,7 +472,7 @@ static void test_usb_telemetry_waits_for_real_frames(void) {
     assert(parse_frame(frame));
     ui_dmm_send_usb_telemetry();
     assert(!strcmp(last_usb_value, "IDLE") && last_usb_valid);
-    assert(!parse_frame(frame));
+    assert(parse_frame(frame) == DMM_FRAME_REPEAT);
 
     make_frame("00L0", 0, 0, 0, 0, frame);
     assert(parse_frame(frame));
@@ -588,9 +595,148 @@ static void test_initial_uart_baud(void) {
     cfg = misc3 = 0;
 }
 
+// A reading the meter IC stopped confirming must not stay on screen as if it
+// were live: 0.000 V from before the probe touched a live wire is dangerous.
+// Main-loop passes of 20 ms, as on the device.
+static void advance_ms(uint32_t ms) {
+    for (uint32_t t = 0; t < ms; t += 20u) {
+        dmm_tick(20u);
+    }
+}
+
+static void test_reading_goes_stale_without_frames(void) {
+    uint8_t frame[9];
+
+    setup(1);
+    make_frame("1234", 2, 0, 0, 2, frame);
+    assert(parse_frame(frame) && dmm_has_reading());
+    dmm_started = dmm_powered = 1;
+    dmm_settle_ms = 0;
+    dmm_tick(5000u); // one stalled main-loop pass (screenshot, staging) is not silence
+    assert(dmm_has_reading());
+    assert(parse_frame(frame) || dmm_has_reading()); // an unchanged frame still confirms it
+    advance_ms(DMM_STALE_MS - 20u);
+    assert(dmm_has_reading());
+    assert(parse_frame(frame) || dmm_has_reading());
+    advance_ms(DMM_STALE_MS - 20u);
+    assert(dmm_has_reading());
+    advance_ms(20u);
+    assert(!dmm_has_reading() && !dmm_value_is_numeric());
+    assert(dmm_baud_locked); // the UART clock was right; only the reading is old
+    assert(parse_frame(frame) && dmm_has_reading());
+    dmm_started = dmm_powered = 0;
+}
+
+// AVG used to stop following once |delta| < count: 100 x 1.000 V then
+// 300 x 1.050 V showed about 1.025 V instead of 1.0375 V.
+static void test_average_follows_readings(void) {
+    uint8_t low[9], high[9];
+
+    setup(1);
+    dmm_stats_reset();
+    make_frame("1000", 2, 0, 0, 2, low);
+    make_frame("1050", 2, 0, 0, 2, high);
+    dmm_powered = 1;
+    dmm_settle_ms = 0;
+    unsigned changed = 0;
+    for (unsigned i = 0; i < 400u; ++i) {
+        const uint8_t *frame = i < 100u ? low : high;
+        for (unsigned j = 0; j < 9u; ++j) rx_byte(frame[j]);
+        dmm_frame_result_t result = dmm_poll();
+        assert(result != DMM_FRAME_NONE && dmm_poll() == DMM_FRAME_NONE);
+        changed += result == DMM_FRAME_CHANGED;
+        uint8_t dirty = dmm_accumulate_reading(result == DMM_FRAME_CHANGED);
+        if (i > 0 && i < 100u) assert(!dirty);
+    }
+    assert(changed == 2u);
+    assert(!strcmp(dmm_display_value(), "1.050"));
+    assert(dmm_stats.valid && dmm_stats.run.count == 400u);
+    assert(dmm_running_mean(&dmm_stats.run) == 1038); // 1.0375 V, rounded half up
+    assert(dmm_stats.run.min == 1000 && dmm_stats.run.max == 1050);
+}
+
+static void set_reading(const char *value) {
+    strcpy(dmm_value, value);
+    assert(parse_fixed_units(dmm_value, &dmm_value_fixed));
+}
+
+// HOLD freezes what is on screen. In REL that is the difference; holding the
+// absolute value under a "REL" tag showed 1.050 where +0.050 had been.
+static void test_hold_keeps_relative_value(void) {
+    char shown[12];
+
+    setup(1);
+    dmm_valid = dmm_numeric_valid = 1;
+    strcpy(dmm_unit, "V");
+    set_reading("1.000");
+    dmm_toggle_relative();
+    set_reading("1.050");
+    strcpy(shown, dmm_display_value());
+    assert(!strcmp(shown, "0.0500"));
+    dmm_toggle_hold();
+    assert(dmm_hold_active && dmm_rel_active);
+    set_reading("2.000");
+    assert(!strcmp(dmm_display_value(), shown));
+    dmm_toggle_relative(); // the held value belongs to REL, so both end
+    assert(!dmm_rel_active && !dmm_hold_active);
+    assert(!strcmp(dmm_display_value(), "2.000"));
+}
+
+// HOLD freezes MIN/AVG/MAX with the reading instead of wiping them, and they
+// carry on afterwards; only a mode or REL change starts them afresh.
+static void test_hold_freezes_statistics(void) {
+    uint8_t frame[9];
+
+    setup(1);
+    dmm_stats_reset();
+    make_frame("1000", 2, 0, 0, 2, frame);
+    for (unsigned i = 0; i < 5u; ++i) {
+        (void)parse_frame(frame);
+        dmm_stats_update();
+    }
+    dmm_toggle_hold();
+    assert(dmm_hold_active && dmm_stats.valid && dmm_stats.run.count == 5u);
+    make_frame("2000", 2, 0, 0, 2, frame);
+    (void)parse_frame(frame);
+    dmm_stats_update();
+    assert(dmm_stats.run.count == 5u && dmm_stats.run.max == 1000);
+    dmm_toggle_hold();
+    assert(!dmm_hold_active && dmm_stats.valid && dmm_stats.run.count == 5u);
+    dmm_stats_update();
+    assert(dmm_stats.run.count == 6u && dmm_stats.run.max == 2000);
+}
+
+// AUTO says what the meter detected, named from the unit in the frame. The
+// decoder reads no AC/DC flag (frame[2] bit 0 is ignored, see above), so the
+// title names the quantity only and never claims AC or DC.
+static void test_auto_title(void) {
+    static const char *const voltage = "Auto \xC2\xB7 Voltage";
+    assert(!strcmp(dmm_auto_title("MV", "12.3"), voltage));
+    assert(!strcmp(dmm_auto_title("MOHM", "OPEN"), "Auto \xC2\xB7 Resistance"));
+    assert(!strcmp(dmm_auto_title("UF", "4.70"), "Auto \xC2\xB7 Capacitance"));
+    assert(!strcmp(dmm_auto_title("MA", "1.23"), "Auto \xC2\xB7 Current"));
+    assert(!strcmp(dmm_auto_title("DEG", "23"), "Auto \xC2\xB7 Temperature"));
+    assert(!strcmp(dmm_auto_title("V", "AUTO"), "Auto Detect"));
+    assert(!strcmp(dmm_auto_title("", "12"), "Auto Detect"));
+
+    setup(DMM_MODE_AUTO);
+    assert(!strcmp(dmm_card_title(), "Auto Detect"));
+    reading(0, "0507", 4, 0, 0, 2, "5.07", "V");
+    assert(!strcmp(dmm_card_title(), voltage));
+    reading(0, "1204", 2, 0x40, 0x20, 0, "1.204", "KOHM");
+    assert(!strcmp(dmm_card_title(), "Auto \xC2\xB7 Resistance"));
+    reading(1, "0507", 4, 0, 0, 2, "5.07", "V");
+    assert(!strcmp(dmm_card_title(), "DC Voltage"));
+}
+
 int main(void) {
+    test_hold_freezes_statistics();
+    test_hold_keeps_relative_value();
+    test_average_follows_readings();
+    test_reading_goes_stale_without_frames();
     test_initial_uart_baud();
     test_stock_decoding();
+    test_auto_title();
     test_display_units_are_si();
     test_temperature_scale_changes_only_with_accepted_reading();
     test_dmm_group_selection();
