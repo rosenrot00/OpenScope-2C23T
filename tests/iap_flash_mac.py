@@ -73,13 +73,13 @@ class FlashTests(unittest.TestCase):
                 return {"AllDisksAndPartitions": [{"DeviceIdentifier": n} for n in devices]}
             return dict(devices[args[-1]], DeviceIdentifier=args[-1])
 
-        info = dict(Whole=True, Internal=False, BusProtocol="USB", MediaName="Artery Msc iap Media",
-                    TotalSize=1048576, DeviceBlockSize=2048)
+        info = dict(WholeDisk=True, Internal=False, BusProtocol="USB", MediaName="Artery Msc iap Media",
+                    Size=1048576, DeviceBlockSize=2048)
         with patch.object(iap, "diskutil_plist", plist):
             devices = {"disk2": info}
             self.assertEqual(iap.find_disk(), "disk2")
-            for key, value in dict(Whole=False, Internal=True, BusProtocol="SATA", MediaName="Flash",
-                                   TotalSize=8388608, DeviceBlockSize=512).items():
+            for key, value in dict(WholeDisk=False, Internal=True, BusProtocol="SATA", MediaName="Flash",
+                                   Size=8388608, DeviceBlockSize=512).items():
                 devices = {"disk2": dict(info, **{key: value})}
                 with self.subTest(key=key), self.assertRaises(ValueError):
                     iap.find_disk()

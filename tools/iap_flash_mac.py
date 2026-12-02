@@ -36,9 +36,10 @@ def load_image(path):
 
 
 def is_candidate(info, name):
-    return (info.get("DeviceIdentifier") == name and info.get("Whole") is True
+    # Size is the whole disk; TotalSize is the mounted FAT volume (1024000 B).
+    return (info.get("DeviceIdentifier") == name and info.get("WholeDisk") is True
             and info.get("Internal") is False and info.get("BusProtocol") == "USB"
-            and info.get("TotalSize") == 512 * BLOCK and info.get("DeviceBlockSize") == BLOCK
+            and info.get("Size") == 512 * BLOCK and info.get("DeviceBlockSize") == BLOCK
             and re.search(r"\bMsc iap(?: Media)?$", info.get("MediaName", ""), re.I) is not None)
 
 
