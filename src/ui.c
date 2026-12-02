@@ -5754,12 +5754,16 @@ static uint16_t scope_channel_color(uint8_t ch) {
     return ch == 2u ? C_CH2 : C_CH1;
 }
 
-static uint16_t scope_measure_pill_w(uint8_t ch, uint8_t measure) {
-    char value[12];
+static uint16_t scope_value_pill_w(uint8_t measure, const char *value) {
     char pretty[16];
-    scope_measure_value_for(value, ch, measure);
     scope_pretty_value(value, pretty, sizeof(pretty));
     return scope_pill_width(scope_measure_pretty_label(measure), pretty);
+}
+
+static uint16_t scope_measure_pill_w(uint8_t ch, uint8_t measure) {
+    char value[12];
+    scope_measure_value_for(value, ch, measure);
+    return scope_value_pill_w(measure, value);
 }
 
 // The box one channel's pills fill in draw_scope_measure_readout (called
@@ -6337,6 +6341,28 @@ static int roll_x(int i) {
     return PLOT_X + 1 + i * (PLOT_W - 3) / (SCOPE_SLOW_ROLL_MAX_POINTS - 1);
 }
 
+// Measurement pills whose value changed join the damage. The trigger tag and the
+// gaps in its dashes follow the pill widths, so a width change redraws everything.
+static void roll_include_changed_measurements(void) {
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        unsigned rows = scope_measure_enabled_count(ch);
+        if (!rows) continue;
+        int y = scope_measure_first_y(PLOT_Y + PLOT_H, rows);
+        for (uint8_t m = 0; m < SCOPE_MEASURE_COUNT; ++m) {
+            if (!scope_measure_enabled_for(ch, m)) continue;
+            char value[12];
+            scope_measure_value_for(value, ch, m);
+            if (!ui_text_equal(value, roll_painted.value[ch][m])) {
+                if (scope_value_pill_w(m, value) != scope_value_pill_w(m, roll_painted.value[ch][m])) roll_partial = 0;
+                ui_text_copy(roll_painted.value[ch][m], value, sizeof(value));
+                roll_include(ch ? LCD_WIDTH / 2 : PLOT_X, y,
+                             ch ? PLOT_X + PLOT_W - 1 : LCD_WIDTH / 2, y + SCOPE_PILL_H - 1);
+            }
+            y += SCOPE_MEASURE_ROW_H;
+        }
+    }
+}
+
 static void roll_prepare_damage(void) {
     uint16_t count = scope_slow_roll_count;
     int offset = scope_roll_display_offset;
@@ -6382,22 +6408,7 @@ static void roll_prepare_damage(void) {
         }
     }
     if (scope_measure_visible) {
-        for (uint8_t ch = 0; ch < 2; ++ch) {
-            unsigned rows = scope_measure_enabled_count(ch);
-            if (!rows) continue;
-            int y = scope_measure_first_y(PLOT_Y + PLOT_H, rows);
-            for (uint8_t m = 0; m < SCOPE_MEASURE_COUNT; ++m) {
-                if (!scope_measure_enabled_for(ch, m)) continue;
-                char value[12];
-                scope_measure_value_for(value, ch, m);
-                if (!ui_text_equal(value, roll_painted.value[ch][m])) {
-                    ui_text_copy(roll_painted.value[ch][m], value, sizeof(value));
-                    roll_include(ch ? LCD_WIDTH / 2 : PLOT_X, y,
-                                 ch ? PLOT_X + PLOT_W - 1 : LCD_WIDTH / 2, y + SCOPE_PILL_H - 1);
-                }
-                y += SCOPE_MEASURE_ROW_H;
-            }
-        }
+        roll_include_changed_measurements();
     }
     roll_painted.valid = 1;
     roll_painted.timebase = ui.scope_timebase;
