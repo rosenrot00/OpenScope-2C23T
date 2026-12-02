@@ -82,6 +82,7 @@
 #define ADC_SR(base)    REG32((base) + 0x00u)
 #define ADC_CR1(base)   REG32((base) + 0x04u)
 #define ADC_CR2(base)   REG32((base) + 0x08u)
+#define ADC_SMPR1(base) REG32((base) + 0x0Cu)
 #define ADC_SMPR2(base) REG32((base) + 0x10u)
 #define ADC_SQR1(base)  REG32((base) + 0x2Cu)
 #define ADC_SQR3(base)  REG32((base) + 0x34u)

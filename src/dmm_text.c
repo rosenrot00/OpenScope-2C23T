@@ -85,3 +85,19 @@ const char *dmm_auto_title(const char *unit, const char *value) {
     }
     return "Auto Detect";
 }
+
+void format_millivolts(uint16_t mv, char out[8]) {
+    uint16_t hundredths = (uint16_t)((mv % 1000u) / 10u);
+
+    out[0] = (char)('0' + (mv / 10000u) % 10u);
+    out[1] = (char)('0' + (mv / 1000u) % 10u);
+    out[2] = '.';
+    out[3] = (char)('0' + hundredths / 10u);
+    out[4] = (char)('0' + hundredths % 10u);
+    out[5] = ' ';
+    out[6] = 'V';
+    out[7] = 0;
+    if (out[0] == '0') {
+        text_copy(out, &out[1], 8);
+    }
+}

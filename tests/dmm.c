@@ -729,7 +729,23 @@ static void test_auto_title(void) {
     assert(!strcmp(dmm_card_title(), "DC Voltage"));
 }
 
+static void test_format_millivolts(void) {
+    char text[8];
+
+    format_millivolts(3950u, text);
+    assert(!strcmp(text, "3.95 V"));
+    format_millivolts(4005u, text);
+    assert(!strcmp(text, "4.00 V"));
+    format_millivolts(4209u, text);
+    assert(!strcmp(text, "4.20 V"));
+    format_millivolts(12340u, text);
+    assert(!strcmp(text, "12.34 V"));
+    format_millivolts(0u, text);
+    assert(!strcmp(text, "0.00 V"));
+}
+
 int main(void) {
+    test_format_millivolts();
     test_hold_freezes_statistics();
     test_hold_keeps_relative_value();
     test_average_follows_readings();

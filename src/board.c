@@ -1,6 +1,7 @@
 #include "board.h"
 
 #include "app_config.h"
+#include "battery_calc.h"
 #include "clock_tree.h"
 #include "elapsed_clock.h"
 #include "key_timing.h"
@@ -34,7 +35,16 @@ static const key_pin_t key_pins[] = {
     {GPIOD_BASE, 1u << 3, KEY_POWER, 0},
 };
 
+enum {
+    BATTERY_ADC_CHANNEL = 2,     // PA2, behind the 1:2 divider
+    VINTRV_ADC_CHANNEL = 17,     // internal 1.2 V reference
+    BATTERY_TRIMMED_COUNT = 16,  // samples summed after dropping the lowest and highest
+    ADC_CR2_ITSRVEN = 1 << 23,   // CTRL2: temperature sensor and VINTRV enable
+};
+
 static uint16_t g_battery_mv;
+static uint16_t g_battery_reference_mv;
+static uint16_t g_vdda_mv;
 static uint8_t g_battery_percent;
 static uint8_t g_battery_charging;
 static uint8_t g_battery_filter_valid;
@@ -426,40 +436,6 @@ void EXTI9_5_IRQHandler(void) {
 #endif
 }
 
-static uint8_t battery_percent_from_mv(uint16_t mv) {
-    if (mv >= 4100u) {
-        return 100;
-    }
-    if (mv >= 4000u) {
-        return (uint8_t)(95u + (uint32_t)(mv - 4000u) * 5u / 100u);
-    }
-    if (mv >= 3900u) {
-        return (uint8_t)(90u + (uint32_t)(mv - 3900u) * 5u / 100u);
-    }
-    if (mv >= 3800u) {
-        return (uint8_t)(85u + (uint32_t)(mv - 3800u) * 5u / 100u);
-    }
-    if (mv >= 3700u) {
-        return (uint8_t)(75u + (uint32_t)(mv - 3700u) * 10u / 100u);
-    }
-    if (mv >= 3600u) {
-        return (uint8_t)(50u + (uint32_t)(mv - 3600u) * 25u / 100u);
-    }
-    if (mv >= 3500u) {
-        return (uint8_t)(35u + (uint32_t)(mv - 3500u) * 15u / 100u);
-    }
-    if (mv >= 3400u) {
-        return (uint8_t)(15u + (uint32_t)(mv - 3400u) * 20u / 100u);
-    }
-    if (mv >= 3300u) {
-        return (uint8_t)(5u + (uint32_t)(mv - 3300u) * 10u / 100u);
-    }
-    if (mv >= 3200u) {
-        return (uint8_t)(1u + (uint32_t)(mv - 3200u) * 4u / 100u);
-    }
-    return 0;
-}
-
 static uint16_t battery_adc_read_raw(void) {
     ADC_SR(ADC1_BASE) = 0;
     ADC_CR2(ADC1_BASE) |= 1u << 22; // SWSTART
@@ -468,7 +444,7 @@ static uint16_t battery_adc_read_raw(void) {
             return (uint16_t)(ADC_DR(ADC1_BASE) & 0x0FFFu);
         }
     }
-    return 0;
+    return UINT16_MAX; // conversion timeout, not a zero-volt sample
 }
 
 void battery_init(void) {
@@ -480,6 +456,8 @@ void battery_init(void) {
     ADC_CR1(ADC1_BASE) = 0;
     ADC_CR2(ADC1_BASE) = 0;
     ADC_SMPR2(ADC1_BASE) = (ADC_SMPR2(ADC1_BASE) & ~(7u << 6)) | (7u << 6);
+    // VINTRV is a weak source: longest sample time on ADC1_IN17 (SPT1 bits 21-23).
+    ADC_SMPR1(ADC1_BASE) = (ADC_SMPR1(ADC1_BASE) & ~(7u << 21)) | (7u << 21);
     ADC_SQR1(ADC1_BASE) = 0;
     ADC_SQR3(ADC1_BASE) = 2u;
 
@@ -492,18 +470,21 @@ void battery_init(void) {
     for (uint32_t timeout = 0; timeout < 100000u && (ADC_CR2(ADC1_BASE) & (1u << 2)); ++timeout) {
     }
     ADC_CR2(ADC1_BASE) |= (7u << 17) | (1u << 20) | 1u; // software trigger
+    ADC_CR2(ADC1_BASE) |= ADC_CR2_ITSRVEN; // temperature sensor and VINTRV on
     battery_update();
 }
 
-void battery_update(void) {
+// 18 conversions of one channel without the lowest and highest: 16 samples.
+static uint32_t battery_trimmed_sum(uint8_t channel) {
     uint32_t sum = 0;
     uint16_t min_raw = 0x0FFFu;
     uint16_t max_raw = 0;
-    uint16_t raw;
-    uint16_t raw_mv;
 
-    for (uint8_t i = 0; i < 18; ++i) {
-        raw = battery_adc_read_raw();
+    ADC_SQR3(ADC1_BASE) = channel;
+    if (battery_adc_read_raw() == UINT16_MAX) return UINT32_MAX; // settle after switching
+    for (uint8_t i = 0; i < BATTERY_TRIMMED_COUNT + 2u; ++i) {
+        uint16_t raw = battery_adc_read_raw();
+        if (raw == UINT16_MAX) return UINT32_MAX;
         sum += raw;
         if (raw < min_raw) {
             min_raw = raw;
@@ -512,22 +493,42 @@ void battery_update(void) {
             max_raw = raw;
         }
     }
-    sum -= min_raw;
-    sum -= max_raw;
-    raw_mv = (uint16_t)((sum * 6600u + (4095u * 8u)) / (4095u * 16u));
+    return sum - min_raw - max_raw;
+}
 
-    if (!g_battery_filter_valid) {
-        g_battery_mv = raw_mv;
-        g_battery_filter_valid = 1;
-    } else {
-        g_battery_mv = (uint16_t)(((uint32_t)g_battery_mv * 7u + raw_mv + 4u) / 8u);
-    }
-    g_battery_percent = battery_percent_from_mv(g_battery_mv);
+static uint16_t battery_filtered(uint16_t previous, uint16_t sample, uint8_t valid) {
+    return valid ? (uint16_t)(((uint32_t)previous * 7u + sample + 4u) / 8u) : sample;
+}
+
+void battery_update(void) {
     battery_update_charging_status();
+    uint32_t sum = battery_trimmed_sum(BATTERY_ADC_CHANNEL);
+    if (sum == UINT32_MAX) return;
+    uint32_t reference = battery_trimmed_sum(VINTRV_ADC_CHANNEL);
+    uint16_t raw_mv = (uint16_t)((sum * 6600u + (4095u * BATTERY_TRIMMED_COUNT / 2u)) /
+                                 (4095u * BATTERY_TRIMMED_COUNT));
+
+    ADC_SQR3(ADC1_BASE) = BATTERY_ADC_CHANNEL;
+    g_battery_mv = battery_filtered(g_battery_mv, raw_mv, g_battery_filter_valid);
+    if (reference && reference != UINT32_MAX) {
+        uint8_t valid = g_vdda_mv != 0;
+        g_battery_reference_mv = battery_filtered(g_battery_reference_mv, battery_mv_from_reference(sum, reference), valid);
+        g_vdda_mv = battery_filtered(g_vdda_mv, battery_vdda_mv(reference, BATTERY_TRIMMED_COUNT), valid);
+    }
+    g_battery_filter_valid = 1;
+    g_battery_percent = battery_percent_from_mv(g_battery_mv);
 }
 
 void battery_update_charging_status(void) {
     g_battery_charging = gpio_read(GPIOB_BASE, 1u << 0) ? 0u : 1u;
+}
+
+uint16_t battery_reference_millivolts(void) {
+    return g_battery_reference_mv;
+}
+
+uint16_t battery_vdda_millivolts(void) {
+    return g_vdda_mv;
 }
 
 uint16_t battery_millivolts(void) {
