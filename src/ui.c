@@ -4158,6 +4158,24 @@ static void dmm_draw_softkey_label(uint8_t mode, int16_t x, uint16_t fg, uint16_
     gfx_text((int16_t)(end + MARK_GAP), (int16_t)((CAP_MID_X2 - MARK_H + 1) / 2), &font_icons, mark, fg, fill);
 }
 
+// One dot per mode behind a softkey, the current one brighter: shows that
+// pressing the key again steps on, and how many modes the group holds.
+static void dmm_draw_group_dots(uint8_t group, uint16_t center_x, uint8_t active) {
+    enum { DOT = 2, STEP = 5, DOT_Y_OFFSET = 23 };
+    uint8_t count = dmm_groups[group].count;
+    uint8_t current = dmm_group_choice[group];
+    uint16_t x = (uint16_t)(center_x - (count * STEP - (STEP - DOT)) / 2u);
+
+    if (active && dmm_mode_group(ui.dmm_mode, &current) != group) {
+        current = 0xFFu; // AUTO is not part of the group
+    }
+    for (uint8_t i = 0; i < count; ++i) {
+        uint16_t on = active ? D_BG : D_SUB;
+        uint16_t off = active ? D_MUTED : D_DISABLED;
+        lcd_rect((uint16_t)(x + i * STEP), (uint16_t)(DMM_KEYS_Y + DOT_Y_OFFSET), DOT, DOT, i == current ? on : off);
+    }
+}
+
 static void draw_dmm_softkeys(void) {
     uint8_t selected = ui.dmm_mode == DMM_MODE_AUTO ? DMM_GROUP_VOLTAGE : dmm_mode_group(ui.dmm_mode, 0);
     lcd_rect(0, DMM_KEYS_Y - 2u, LCD_WIDTH, LCD_HEIGHT - DMM_KEYS_Y + 2u, D_BG);
@@ -4168,6 +4186,7 @@ static void draw_dmm_softkeys(void) {
         uint16_t fill = active ? D_ACCENT : D_CARD;
         gfx_round_rect(x, DMM_KEYS_Y, 71, DMM_KEYS_H, 13, fill, D_BG);
         dmm_draw_softkey_label(mode, (int16_t)x, active ? D_BG : D_SUB, fill);
+        dmm_draw_group_dots(i, (uint16_t)(x + 71u / 2u), active);
     }
 }
 
