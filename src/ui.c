@@ -4096,7 +4096,7 @@ static void dmm_draw_stats(void) {
             dmm_format_fixed(v, dmm_stats.decimals, shown, 0, text);
             gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, text, D_TEXT, D_CARD);
         } else {
-            gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, "\xE2\x80\x94", D_MUTED, D_CARD);
+            gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, "--", D_MUTED, D_CARD);
         }
     }
 }
