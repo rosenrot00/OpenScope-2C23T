@@ -7643,27 +7643,32 @@ static void draw_settings_tile(uint8_t row, uint16_t x, uint16_t y, uint16_t w, 
     }
 }
 
+// Firmware with its hardware revision on the left; battery voltage and free USB
+// space as two label-over-value columns on the right. The voltage is there to
+// check the battery reading (a full Li-ion cell reads about 4.20 V).
 static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
     char storage[20];
-    int16_t right;
+    char volts[12];
+    char number[12];
+    uint16_t tw;
+    int16_t right = (int16_t)(x + w - 12u);
     int16_t tx;
 
     gfx_round_rect(x, y, w, h, 12, D_CARD, D_BG);
     gfx_round_rect((uint16_t)(x + 9u), (uint16_t)(y + (h - 24u) / 2u), 24, 24, 7, D_TRACK, D_CARD);
     gfx_text((int16_t)(x + 13u), (int16_t)(y + (h - 24u) / 2u + 4u), &font_icons, ICON_INFO_MD, D_SUB, D_TRACK);
-    gfx_text((int16_t)(x + 42u), (int16_t)(y + 8u), &font_small, "Firmware", D_MUTED, D_CARD);
-    tx = gfx_text((int16_t)(x + 42u), (int16_t)(y + 21u), &font_medium, FIRMWARE_VERSION_TEXT, D_TEXT, D_CARD);
+    tx = gfx_text((int16_t)(x + 42u), (int16_t)(y + 8u), &font_small, "Firmware", D_MUTED, D_CARD);
     {
         int16_t left;
         uint16_t pw = (uint16_t)(gfx_text_width(&font_small, hardware_revision_text()) + 12u);
-        dmm_draw_pill((int16_t)(tx + 8 + (int16_t)pw), (uint16_t)(y + 22u), hardware_revision_text(),
+        dmm_draw_pill((int16_t)(tx + 6 + (int16_t)pw), (uint16_t)(y + 7u), hardware_revision_text(),
                       D_SETTINGS_TINT, D_SETTINGS, D_CARD, &left);
     }
+    gfx_text((int16_t)(x + 42u), (int16_t)(y + 21u), &font_medium, FIRMWARE_VERSION_TEXT, D_TEXT, D_CARD);
 
     if (!ui.storage_known || !ui.storage_total_kb) {
         ui_text_copy(storage, "Storage --", sizeof(storage));
     } else {
-        char number[12];
         scope_format_u32(number, ui.storage_free_kb / 1024u);
         ui_text_copy(storage, number, sizeof(storage));
         ui_text_append(storage, ".", sizeof(storage));
@@ -7671,11 +7676,15 @@ static void draw_settings_info(uint16_t x, uint16_t y, uint16_t w, uint16_t h) {
         ui_text_append(storage, number, sizeof(storage));
         ui_text_append(storage, " MB free", sizeof(storage));
     }
-    right = (int16_t)(x + w - 12u);
     gfx_text_right(right, (int16_t)(y + 21u), &font_small, storage, D_SUB, D_CARD);
-    gfx_text((int16_t)(right - (int16_t)gfx_text_width(&font_small, storage) - 16), (int16_t)(y + 20u),
-             &font_icons, ICON_STORAGE_SM, D_MUTED, D_CARD);
     gfx_text_right(right, (int16_t)(y + 8u), &font_small, "USB drive", D_MUTED, D_CARD);
+
+    format_millivolts(battery_millivolts(), volts);
+    tw = gfx_text_width(&font_small, storage);
+    if (tw < gfx_text_width(&font_small, "USB drive")) tw = gfx_text_width(&font_small, "USB drive");
+    right = (int16_t)(right - (int16_t)tw - 12);
+    gfx_text_right(right, (int16_t)(y + 21u), &font_small, volts, D_SUB, D_CARD);
+    gfx_text_right(right, (int16_t)(y + 8u), &font_small, "Battery", D_MUTED, D_CARD);
 }
 
 static void draw_settings_menu(void) {

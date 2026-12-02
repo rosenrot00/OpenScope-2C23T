@@ -18,5 +18,7 @@ void normalize_plain_numeric_text(char text[10]);
 // AC/DC flag from the frame, so the title never claims AC or DC. "Auto
 // Detect" while the IC still shows AUTO or the unit is unknown.
 const char *dmm_auto_title(const char *unit, const char *value);
+// 3950 -> "3.95 V", 12340 -> "12.34 V" (truncated to hundredths).
+void format_millivolts(uint16_t mv, char out[8]);
 
 #endif
