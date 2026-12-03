@@ -279,6 +279,10 @@ void siggen_configure(uint8_t enabled, uint8_t wave, uint32_t freq_hz, uint8_t d
     }
     if (buffer_dirty) {
         build_waveform(enabled, wave, duty_percent, amplitude_tenths_v);
+    }
+    // Reapply the cached sine table after a fixed-frequency retune, just as
+    // selecting the sine again does. Sweep/FM use siggen_set_frequency().
+    if (buffer_dirty || (enabled && timing_dirty && wave == SIGGEN_WAVE_SINE)) {
         fpga_write_signal_buffer(sample_buffer, FPGA_SAMPLE_COUNT);
         delay_ms(SIGGEN_BUFFER_SETTLE_MS);
     }

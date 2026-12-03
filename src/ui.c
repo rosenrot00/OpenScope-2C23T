@@ -1946,11 +1946,11 @@ static void bode_apply_step_freq(void) {
     scope_ch_enabled[0] = 1;
     scope_ch_enabled[1] = 1;
     scope_apply_settings_keep_frame(0);
-    siggen_configure(1u,
-                     SIGGEN_WAVE_SINE,
-                     freq,
-                     50u,
-                     ui_settings.siggen_amp_tenths_v);
+    if (bode_siggen_active) {
+        siggen_set_frequency(freq);
+    } else {
+        siggen_configure(1u, SIGGEN_WAVE_SINE, freq, 50u, ui_settings.siggen_amp_tenths_v);
+    }
     bode_siggen_active = 1;
 }
 

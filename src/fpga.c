@@ -57,6 +57,7 @@ enum {
 };
 
 static volatile uint8_t fpga_hw4_capture_ready_seen;
+static volatile uint8_t fpga_hw4_bus_writing;
 
 static void fpga_hw4_short_delay(void) {
     for (volatile uint32_t i = 0; i < 80u; ++i) {
@@ -196,6 +197,7 @@ static void fpga_hw4_write_neutral_signal_buffer(void) {
 }
 
 static void fpga_hw4_write_timing_frame(uint32_t tuning_word, uint32_t span) {
+    fpga_hw4_bus_writing = 1;
     gpio_set(GPIOB_BASE, FPGA_HW4_MOSI_PIN);
     gpio_set(GPIOA_BASE, FPGA_HW4_SELECT_PIN);
     fpga_hw4_bus_output();
@@ -216,6 +218,7 @@ static void fpga_hw4_write_timing_frame(uint32_t tuning_word, uint32_t span) {
     fpga_hw4_bus_input();
     gpio_clear(GPIOA_BASE, FPGA_HW4_SELECT_PIN);
     gpio_clear(GPIOB_BASE, FPGA_HW4_MOSI_PIN);
+    fpga_hw4_bus_writing = 0;
 }
 
 static void fpga_hw4_config_byte(uint8_t value) {
@@ -298,6 +301,7 @@ void fpga_write_scope_timing(uint32_t span) {
 }
 
 void fpga_write_signal_buffer(const uint8_t *data, uint16_t len) {
+    fpga_hw4_bus_writing = 1;
     gpio_set(GPIOB_BASE, FPGA_HW4_MOSI_PIN);
     gpio_clear(GPIOA_BASE, FPGA_HW4_SELECT_PIN);
     fpga_hw4_bus_output();
@@ -307,6 +311,7 @@ void fpga_write_signal_buffer(const uint8_t *data, uint16_t len) {
     fpga_hw4_bus_input();
     gpio_clear(GPIOA_BASE, FPGA_HW4_SELECT_PIN);
     gpio_clear(GPIOB_BASE, FPGA_HW4_MOSI_PIN);
+    fpga_hw4_bus_writing = 0;
 }
 
 void fpga_capture_latch(void) {
@@ -345,7 +350,9 @@ uint8_t fpga_capture_read(uint8_t *dst, uint16_t len) {
 }
 
 uint8_t fpga_capture_read_slow_point(uint8_t sample[2]) {
-    if (!sample) {
+    // The roll timer uses the same bus in its ISR. Do not switch the pin
+    // direction or clock a read while the foreground is sending a frame.
+    if (!sample || fpga_hw4_bus_writing) {
         return 0;
     }
 

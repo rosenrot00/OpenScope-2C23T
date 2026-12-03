@@ -47,6 +47,7 @@ void siggen_configure(uint8_t enabled, uint8_t wave, uint32_t freq_hz, uint8_t d
     (void)enabled; (void)wave; (void)freq_hz; (void)duty_percent; (void)amplitude_tenths_v;
 }
 void siggen_shutdown(void) {}
+void siggen_set_frequency(uint32_t hz) { (void)hz; }
 void delay_ms(uint32_t ms) { (void)ms; }
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) { (void)data; (void)len; }
 void usb_cdc_send_dmm(const char *mode, const char *val, const char *unit, uint8_t valid) {

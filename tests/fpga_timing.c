@@ -1,5 +1,6 @@
 #include "../src/hw.h"
 #include "../src/scope_timer.h"
+#include "../src/fpga.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -19,6 +20,7 @@ uint32_t board_cycle_counter_read(void) { return cycles++; }
 #endif
 #if HW_TARGET_HW40
 static unsigned reading, rx_bytes, read_edges, counter_accesses;
+static unsigned interrupt_on_write, blocked_interrupts;
 static uint32_t fake_count, fake_data;
 #endif
 
@@ -78,6 +80,15 @@ static void mock_gpio_set(uint32_t base, uint32_t mask) {
             assert(counter_accesses == 4u * rx_bytes + 2u);
 #endif
             return;
+        }
+        if (interrupt_on_write) {
+            interrupt_on_write = 0;
+            uint8_t sample[2] = {0x42, 0x99};
+            uint32_t select = GPIO_ODR(GPIOA_BASE);
+            assert(!fpga_capture_read_slow_point(sample));
+            assert(sample[0] == 0x42 && sample[1] == 0x99);
+            assert(GPIO_ODR(GPIOA_BASE) == select);
+            ++blocked_interrupts;
         }
         assert(transmitted_count < sizeof(transmitted));
         transmitted[transmitted_count++] = (uint8_t)GPIO_ODR(GPIOC_BASE);
@@ -244,6 +255,21 @@ int main(void) {
     SPI_STS(SPI3_BASE) = 2;
     fpga_write_generator_timing(42950);
     assert_frame(42950, FPGA_SAMPLE_COUNT);
+#if HW_TARGET_HW40
+    interrupt_on_write = 1;
+    fpga_write_generator_timing(85900);
+    assert_frame(85900, FPGA_SAMPLE_COUNT);
+    assert(blocked_interrupts == 1);
+    const uint8_t wave[] = {12, 34, 56};
+    interrupt_on_write = 1;
+    fpga_write_signal_buffer(wave, sizeof(wave));
+    assert(blocked_interrupts == 2 && transmitted_count == sizeof(wave));
+    for (unsigned i = 0; i < sizeof(wave); ++i) assert(transmitted[i] == wave[i]);
+    assert(!fpga_hw4_bus_writing);
+    transmitted_count = 0;
+    fpga_write_generator_timing(42950);
+    assert_frame(42950, FPGA_SAMPLE_COUNT);
+#endif
     static const uint32_t spans[] = {0, 52, 52428, 0x80000, 0x100000};
     for (unsigned i = 0; i < sizeof(spans) / sizeof(spans[0]); ++i) {
         fpga_write_scope_timing(spans[i]);

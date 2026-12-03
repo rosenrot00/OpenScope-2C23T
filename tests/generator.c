@@ -10,6 +10,7 @@ static uint32_t tuning_word;
 static uint32_t scope_span;
 static unsigned timing_writes;
 static unsigned buffer_writes;
+static uint32_t tuning_at_buffer_write;
 static uint8_t output_buffer[FPGA_SAMPLE_COUNT];
 static uint8_t file_load_ok;
 static uint8_t available_files = 2;
@@ -25,6 +26,7 @@ void fpga_write_scope_timing(uint32_t span) { scope_span = span; }
 void fpga_write_signal_buffer(const uint8_t *data, uint16_t len) {
     assert(len == FPGA_SAMPLE_COUNT);
     memcpy(output_buffer, data, len);
+    tuning_at_buffer_write = tuning_word;
     ++buffer_writes;
 }
 void delay_ms(uint32_t ms) { (void)ms; }
@@ -309,10 +311,35 @@ static void test_bode_ownership(void) {
     for (unsigned i = 0; i < 10; ++i) ui_tick(20);
     assert(tuning_word == word && scope_span == span);
     assert(buffer_writes == uploads && timing_writes == writes && gen_deferred_apply);
+    ++bode_current_step;
+    bode_apply_step_freq();
+    assert(tuning_word != word && buffer_writes == uploads && timing_writes == writes + 1);
     bode_shutdown(1);
     assert(!bode_siggen_active && gen_running && !gen_deferred_apply);
     ui_tick(20);
     assert(timing_writes > writes);
+}
+
+static void test_sine_retune(void) {
+    uint8_t expected[FPGA_SAMPLE_COUNT];
+    siggen_configure(1, SIGGEN_WAVE_SINE, 1000, 50, 33);
+    memcpy(expected, output_buffer, sizeof(expected));
+    unsigned timing = timing_writes, uploads = buffer_writes;
+    uint32_t word = tuning_word;
+
+    siggen_configure(1, SIGGEN_WAVE_SINE, 2000, 50, 33);
+    assert(timing_writes == timing + 1 && buffer_writes == uploads + 1);
+    assert(tuning_word != word && tuning_word == tuning_at_buffer_write);
+    assert(!memcmp(expected, output_buffer, sizeof(expected)));
+    siggen_configure(1, SIGGEN_WAVE_SINE, 2000, 50, 33);
+    assert(timing_writes == timing + 1 && buffer_writes == uploads + 1);
+
+    siggen_set_frequency(3000);
+    assert(timing_writes == timing + 2 && buffer_writes == uploads + 1);
+    siggen_configure(1, SIGGEN_WAVE_SQUARE, 3000, 50, 33);
+    uploads = buffer_writes;
+    siggen_configure(1, SIGGEN_WAVE_SQUARE, 4000, 50, 33);
+    assert(timing_writes == timing + 3 && buffer_writes == uploads);
 }
 
 static void test_waveform_bounds(void) {
@@ -870,6 +897,7 @@ int main(void) {
     test_failed_csv();
     test_deferred_uploads();
     test_bode_ownership();
+    test_sine_retune();
     test_waveform_bounds();
     test_sweep_units();
     test_sweep_off_restores_carrier();
