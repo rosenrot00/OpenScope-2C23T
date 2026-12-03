@@ -49,7 +49,7 @@
 // The build sets this (see VERSION in the Makefile); the literal is the
 // fallback for host builds, and tests/dmm.c checks the two agree.
 #ifndef FIRMWARE_VERSION_TEXT
-#define FIRMWARE_VERSION_TEXT "v2026.12.3"
+#define FIRMWARE_VERSION_TEXT "v2026.12.4"
 #endif
 #ifndef SCOPE_UI_SAFE_STUB
 #define SCOPE_UI_SAFE_STUB 1
@@ -385,6 +385,11 @@ static uint8_t scope_fft_display = 0; // 0 = NORMAL, 1 = AVERAGING, 2 = MAX HOLD
 static float fft_history[FFT_SIZE / 2] = {0.0f};
 static float fft_input_buffer[FFT_SIZE];
 static float fft_output_buffer[FFT_SIZE / 2];
+static struct {
+    uint16_t frame, base, count, peak;
+    uint8_t src, window, display, range, probe, timebase;
+    float amplitude, hz_per_bin;
+} fft_result;
 static uint8_t scope_hide_traces = 0; // 0=NONE, 1=CH1, 2=CH2, 3=ALL
 static uint32_t bode_start_hz = 100u;
 static uint32_t bode_stop_hz = 100000u;
@@ -971,6 +976,9 @@ static const char *fw_update_status_text(const fw_update_status_t *status) {
         }
         if (status->error == FW_UPDATE_ERR_BATTERY) {
             return "BATTERY TOO LOW";
+        }
+        if (status->error == FW_UPDATE_ERR_LOGO_BACKUP) {
+            return "LOGO BACKUP FAILED";
         }
         return "UPDATE ERROR";
     }
@@ -1633,34 +1641,38 @@ static void ui_draw_math_menu(void) {
     }
 }
 
-static void ui_draw_fft_spectrum(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t gh) {
-    if (scope_fft_src != 1u && scope_fft_src != 2u) {
-        return;
-    }
-    if (ui.scope_display != SCOPE_DISPLAY_YT || scope_slow_roll_active() || !scope_frame_valid) {
+static void scope_prepare_fft(void) {
+    if (scope_fft_src < 1u || scope_fft_src > 2u ||
+        ui.scope_display != SCOPE_DISPLAY_YT || scope_slow_roll_active() || !scope_frame_valid ||
+        !scope_ch_enabled[scope_fft_src - 1u]) {
+        fft_result.src = 0;
         return;
     }
 
     uint8_t target_ch = (uint8_t)(scope_fft_src - 1u);
-    if (target_ch >= 2u || !scope_ch_enabled[target_ch]) {
-        return;
-    }
-
     uint16_t visible_samples = scope_visible_sample_count();
-    if (visible_samples < 2u) {
-        return;
-    }
-    if (visible_samples > SCOPE_SAMPLE_COUNT) {
-        visible_samples = SCOPE_SAMPLE_COUNT;
-    }
-
     uint16_t source_count = visible_samples < FFT_SIZE ? visible_samples : FFT_SIZE;
     uint16_t base = scope_capture_window_start();
-    float sum = 0.0f;
-
-    for (uint16_t i = 0; i < FFT_SIZE; ++i) {
-        fft_input_buffer[i] = 0.0f;
+    uint8_t range = scope_channel_range_index(target_ch);
+    uint8_t probe = scope_probe_x10[target_ch];
+    uint8_t same_settings = fft_result.src == scope_fft_src && fft_result.window == scope_fft_window &&
+        fft_result.display == scope_fft_display && fft_result.range == range && fft_result.probe == probe &&
+        fft_result.timebase == ui.scope_timebase && fft_result.count == visible_samples;
+    uint8_t same_frame = fft_result.frame == scope_frame_id;
+    if (same_settings && same_frame && fft_result.base == base) return;
+    if (!same_settings || (same_frame && fft_result.base != base)) {
+        for (unsigned i = 0; i < FFT_SIZE / 2u; ++i) fft_history[i] = 0;
     }
+    fft_result.src = scope_fft_src;
+    fft_result.window = scope_fft_window;
+    fft_result.display = scope_fft_display;
+    fft_result.range = range;
+    fft_result.probe = probe;
+    fft_result.timebase = ui.scope_timebase;
+    fft_result.count = visible_samples;
+    fft_result.frame = scope_frame_id;
+    fft_result.base = base;
+    float sum = 0.0f;
 
     for (uint16_t i = 0; i < source_count; ++i) {
         float sample_pos;
@@ -1669,25 +1681,21 @@ static void ui_draw_fft_spectrum(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t
         float weight;
         float value;
 
-        if (visible_samples <= FFT_SIZE) {
-            sample_pos = (float)i;
-        } else {
+        if (visible_samples > FFT_SIZE) {
             sample_pos = ((float)i * (float)(visible_samples - 1u)) / (float)(FFT_SIZE - 1u);
+            idx_low = (uint16_t)sample_pos;
+            idx_high = idx_low + 1u < visible_samples ? idx_low + 1u : idx_low;
+            weight = sample_pos - (float)idx_low;
+        } else {
+            idx_low = idx_high = i;
+            weight = 0.0f;
         }
-        idx_low = (uint16_t)sample_pos;
-        idx_high = (uint16_t)(idx_low + 1u);
-        if (idx_high >= visible_samples) {
-            idx_high = (uint16_t)(visible_samples - 1u);
-        }
-        weight = sample_pos - (float)idx_low;
 
-        uint16_t sample_idx0 = (uint16_t)(base + idx_low);
-        uint16_t sample_idx1 = (uint16_t)(base + idx_high);
-        float v0 = (float)scope_raw_delta_mv(target_ch,
-            scope_samples[(uint16_t)(sample_idx0 * 2u + target_ch)]);
-        float v1 = (float)scope_raw_delta_mv(target_ch,
-            scope_samples[(uint16_t)(sample_idx1 * 2u + target_ch)]);
-        value = v0 + (v1 - v0) * weight;
+        value = (float)scope_raw_delta_mv(target_ch, scope_samples[2u * (base + idx_low) + target_ch]);
+        if (weight != 0.0f) {
+            float next = (float)scope_raw_delta_mv(target_ch, scope_samples[2u * (base + idx_high) + target_ch]);
+            value += (next - value) * weight;
+        }
         fft_input_buffer[i] = value;
         sum += value;
     }
@@ -1705,34 +1713,34 @@ static void ui_draw_fft_spectrum(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t
     for (uint16_t i = 1u; i < num_bins; ++i) {
         if (scope_fft_display == 1u) {
             fft_history[i] = (0.25f * fft_output_buffer[i]) + (0.75f * fft_history[i]);
-            fft_output_buffer[i] = fft_history[i];
         } else if (scope_fft_display == 2u) {
             if (fft_output_buffer[i] > fft_history[i]) {
                 fft_history[i] = fft_output_buffer[i];
             }
-            fft_output_buffer[i] = fft_history[i];
         } else {
             fft_history[i] = fft_output_buffer[i];
         }
-        if (fft_output_buffer[i] > max_amplitude) {
-            max_amplitude = fft_output_buffer[i];
+        if (fft_history[i] > max_amplitude) {
+            max_amplitude = fft_history[i];
             peak_bin = i;
         }
     }
     fft_history[0] = fft_output_buffer[0];
-    if (max_amplitude <= 0.0f) {
-        return;
-    }
-
     float effective_sample_ns = (float)scope_sample_period_ns();
     if (visible_samples > FFT_SIZE) {
         effective_sample_ns *= (float)(visible_samples - 1u) / (float)(FFT_SIZE - 1u);
     }
-    float sample_rate_hz = 1000000000.0f / effective_sample_ns;
-    float f_max_hz = sample_rate_hz / 2.0f;
-    float hz_per_bin = sample_rate_hz / (float)FFT_SIZE;
+    fft_result.hz_per_bin = (1000000000.0f / effective_sample_ns) / (float)FFT_SIZE;
+    fft_result.amplitude = max_amplitude;
+    fft_result.peak = peak_bin;
+}
 
-    uint16_t bar_color = target_ch ? C_CH2 : C_CH1;
+static void ui_draw_fft_spectrum(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t gh) {
+    if (!fft_result.src || fft_result.amplitude <= 0.0f) return;
+    const uint16_t num_bins = FFT_SIZE / 2u;
+    float f_max_hz = fft_result.hz_per_bin * num_bins;
+    float height_scale = (float)(gh - 8u) / fft_result.amplitude;
+    uint16_t bar_color = fft_result.src == 2u ? C_CH2 : C_CH1;
     uint16_t axis_color = D_PLOT_AXIS;
     uint16_t y_bottom = (uint16_t)(gy + gh - 2u);
     uint16_t y_axis_top = (uint16_t)(gy + 2u);
@@ -1746,7 +1754,7 @@ static void ui_draw_fft_spectrum(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t
 
     for (uint16_t i = 1u; i < num_bins; ++i) {
         uint16_t x_pos = (uint16_t)(gx + ((uint32_t)i * gw) / num_bins);
-        int16_t bar_height = (int16_t)((fft_output_buffer[i] * (float)(gh - 8u)) / max_amplitude);
+        int16_t bar_height = (int16_t)(fft_history[i] * height_scale);
         if (bar_height > (int16_t)(gh - 6u)) {
             bar_height = (int16_t)(gh - 6u);
         }
@@ -1755,7 +1763,7 @@ static void ui_draw_fft_spectrum(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t
         }
     }
 
-    scope_format_frequency_reading(freq_label, (uint32_t)((float)peak_bin * hz_per_bin + 0.5f));
+    scope_format_frequency_reading(freq_label, (uint32_t)((float)fft_result.peak * fft_result.hz_per_bin + 0.5f));
     {
         char pretty[20];
         uint16_t w;
@@ -6319,25 +6327,28 @@ static scope_trace_cache_t *scope_trace_prepare(uint8_t ch2,
 }
 
 enum { PLOT_X = 8, PLOT_Y = 28, PLOT_W = 304, PLOT_H = 190 };
-typedef struct { int16_t x0, y0, x1, y1; } roll_rect_t;
+typedef struct { int16_t x0, y0, x1, y1; } scope_damage_rect_t;
 static struct {
-    int16_t y[2][SCOPE_SLOW_ROLL_MAX_POINTS];
+    union {
+        int16_t y[2][SCOPE_SLOW_ROLL_MAX_POINTS];
+        scope_column_t columns[2][PLOT_W - 2];
+    };
     char value[2][SCOPE_MEASURE_COUNT][12];
     uint16_t count, seq;
     int16_t offset;
-    uint8_t valid, timebase;
-} roll_painted;
-static roll_rect_t roll_damage;
-static uint8_t roll_partial;
+    uint8_t valid, timebase, yt_valid, yt_channels;
+} scope_painted;
+static scope_damage_rect_t scope_damage;
+static uint8_t scope_partial;
 
-static void roll_include(int x0, int y0, int x1, int y1) {
+static void scope_damage_include(int x0, int y0, int x1, int y1) {
     if (y0 < PLOT_Y + 1) y0 = PLOT_Y + 1;
     if (y1 > PLOT_Y + PLOT_H - 2) y1 = PLOT_Y + PLOT_H - 2;
     if (y1 < y0) return;
-    if (x0 < roll_damage.x0) roll_damage.x0 = x0;
-    if (x1 > roll_damage.x1) roll_damage.x1 = x1;
-    if (y0 < roll_damage.y0) roll_damage.y0 = y0;
-    if (y1 > roll_damage.y1) roll_damage.y1 = y1;
+    if (x0 < scope_damage.x0) scope_damage.x0 = x0;
+    if (x1 > scope_damage.x1) scope_damage.x1 = x1;
+    if (y0 < scope_damage.y0) scope_damage.y0 = y0;
+    if (y1 > scope_damage.y1) scope_damage.y1 = y1;
 }
 
 static int roll_x(int i) {
@@ -6346,7 +6357,7 @@ static int roll_x(int i) {
 
 // Measurement pills whose value changed join the damage. The trigger tag and the
 // gaps in its dashes follow the pill widths, so a width change redraws everything.
-static void roll_include_changed_measurements(void) {
+static void scope_include_changed_measurements(void) {
     for (uint8_t ch = 0; ch < 2; ++ch) {
         unsigned rows = scope_measure_enabled_count(ch);
         if (!rows) continue;
@@ -6355,10 +6366,10 @@ static void roll_include_changed_measurements(void) {
             if (!scope_measure_enabled_for(ch, m)) continue;
             char value[12];
             scope_measure_value_for(value, ch, m);
-            if (!ui_text_equal(value, roll_painted.value[ch][m])) {
-                if (scope_value_pill_w(m, value) != scope_value_pill_w(m, roll_painted.value[ch][m])) roll_partial = 0;
-                ui_text_copy(roll_painted.value[ch][m], value, sizeof(value));
-                roll_include(ch ? LCD_WIDTH / 2 : PLOT_X, y,
+            if (!ui_text_equal(value, scope_painted.value[ch][m])) {
+                if (scope_value_pill_w(m, value) != scope_value_pill_w(m, scope_painted.value[ch][m])) scope_partial = 0;
+                ui_text_copy(scope_painted.value[ch][m], value, sizeof(value));
+                scope_damage_include(ch ? LCD_WIDTH / 2 : PLOT_X, y,
                              ch ? PLOT_X + PLOT_W - 1 : LCD_WIDTH / 2, y + SCOPE_PILL_H - 1);
             }
             y += SCOPE_MEASURE_ROW_H;
@@ -6369,29 +6380,29 @@ static void roll_include_changed_measurements(void) {
 static void roll_prepare_damage(void) {
     uint16_t count = scope_slow_roll_count;
     int offset = scope_roll_display_offset;
-    roll_partial = roll_painted.valid && roll_painted.timebase == ui.scope_timebase;
-    roll_damage = (roll_rect_t){LCD_WIDTH, LCD_HEIGHT, -1, -1};
+    scope_partial = scope_painted.valid && scope_painted.timebase == ui.scope_timebase;
+    scope_damage = (scope_damage_rect_t){LCD_WIDTH, LCD_HEIGHT, -1, -1};
     // Before the ring fills, only the joining segment and the new tail can change.
     unsigned start = 0;
     unsigned end = SCOPE_SLOW_ROLL_MAX_POINTS;
-    if (roll_partial && !offset && !roll_painted.offset && count > roll_painted.count &&
-        count - roll_painted.count == (uint16_t)(scope_slow_roll_seq - roll_painted.seq)) {
-        start = roll_painted.count;
+    if (scope_partial && !offset && !scope_painted.offset && count > scope_painted.count &&
+        count - scope_painted.count == (uint16_t)(scope_slow_roll_seq - scope_painted.seq)) {
+        start = scope_painted.count;
         end = count;
     }
     for (unsigned ch = 0; ch < 2; ++ch) {
         int center = scope_channel_center(scope_channel_base_center_for(ch), ch);
-        int prev_old = start ? roll_painted.y[ch][start - 1] : INT16_MIN, prev_new = prev_old;
+        int prev_old = start ? scope_painted.y[ch][start - 1] : INT16_MIN, prev_new = prev_old;
         int prev_changed = 0;
         if (!scope_ch_enabled[ch] || (scope_hide_traces & (1u << ch))) continue;
         for (unsigned col = start; col < end; ++col) {
             int i = (int)col - offset;
-            int old = roll_painted.y[ch][col];
+            int old = scope_painted.y[ch][col];
             int y = i >= 0 && i < count ?
                     scope_scaled_sample_y(ch, scope_slow_roll_raw_at(ch, i), center,
                                           PLOT_H, INT16_MIN + 1, INT16_MAX) : INT16_MIN;
             int changed = old != y;
-            if (roll_partial && (changed || prev_changed)) {
+            if (scope_partial && (changed || prev_changed)) {
                 int lo = INT16_MAX, hi = INT16_MIN;
                 if (y != INT16_MIN) { lo = hi = y; }
                 if (old != INT16_MIN && old < lo) lo = old;
@@ -6404,20 +6415,62 @@ static void roll_prepare_damage(void) {
                     if (prev_old < lo) lo = prev_old;
                     if (prev_old > hi) hi = prev_old;
                 }
-                roll_include(roll_x(col ? col - 1 : col), lo, roll_x(col), hi + !ch);
+                scope_damage_include(roll_x(col ? col - 1 : col), lo, roll_x(col), hi + !ch);
             }
-            roll_painted.y[ch][col] = y;
+            scope_painted.y[ch][col] = y;
             prev_old = old; prev_new = y; prev_changed = changed;
         }
     }
     if (scope_measure_visible) {
-        roll_include_changed_measurements();
+        scope_include_changed_measurements();
     }
-    roll_painted.valid = 1;
-    roll_painted.timebase = ui.scope_timebase;
-    roll_painted.count = count;
-    roll_painted.seq = scope_slow_roll_seq;
-    roll_painted.offset = offset;
+    scope_painted.valid = 1;
+    scope_painted.timebase = ui.scope_timebase;
+    scope_painted.count = count;
+    scope_painted.seq = scope_slow_roll_seq;
+    scope_painted.offset = offset;
+}
+
+static scope_column_t scope_clipped_column(scope_column_t c, uint8_t ch) {
+    unsigned lo = c.top, hi = c.bottom + !ch;
+    if (lo < PLOT_Y + 1) lo = PLOT_Y + 1;
+    if (hi > PLOT_Y + PLOT_H - 2) hi = PLOT_Y + PLOT_H - 2;
+    return lo <= hi ? (scope_column_t){lo, hi} : (scope_column_t){255u, 0u};
+}
+
+static void scope_yt_prepare_damage(void) {
+    uint8_t channels = scope_ch_enabled[0] | (scope_ch_enabled[1] << 1u);
+    uint16_t width = PLOT_W - 3u, x = PLOT_X + 1u;
+    scope_partial = scope_painted.yt_valid && scope_painted.timebase == ui.scope_timebase &&
+                   scope_painted.yt_channels == channels;
+    scope_damage = (scope_damage_rect_t){LCD_WIDTH, LCD_HEIGHT, -1, -1};
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        if (!(channels & (1u << ch)) || (scope_hide_traces & (1u << ch))) continue;
+        int16_t base = (int16_t)(PLOT_Y + PLOT_H / 2 + (ch ? 28 : -28));
+        int16_t center = scope_channel_center(base, ch);
+        const scope_trace_cache_t *trace = scope_trace_prepare(ch, x, center, PLOT_H, width,
+                                                              PLOT_Y + 1, PLOT_Y + PLOT_H - 2);
+        for (uint16_t i = 0; i < trace->count; ++i) {
+            scope_column_t prev = scope_painted.columns[ch][i];
+            scope_column_t next = scope_clipped_column(trace->columns[i], ch);
+            if (scope_partial && (prev.top != next.top || prev.bottom != next.bottom)) {
+                scope_damage_include(x + i, prev.top, x + i, prev.bottom);
+                scope_damage_include(x + i, next.top, x + i, next.bottom);
+            }
+            scope_painted.columns[ch][i] = next;
+        }
+    }
+    uint8_t can_reuse = scope_partial;
+    if (scope_measure_visible) scope_include_changed_measurements();
+    if (can_reuse && !scope_partial) {
+        // A pill width change can also move the trigger tag anywhere on the
+        // plot, but does not affect the header or scale bar.
+        scope_damage = (scope_damage_rect_t){PLOT_X, PLOT_Y, PLOT_X + PLOT_W - 1, PLOT_Y + PLOT_H - 1};
+        scope_partial = 1;
+    }
+    scope_painted.yt_valid = 1;
+    scope_painted.yt_channels = channels;
+    scope_painted.timebase = ui.scope_timebase;
 }
 
 static void draw_scope_slow_roll_trace(uint8_t ch,
@@ -6445,10 +6498,10 @@ static void draw_scope_slow_roll_trace(uint8_t ch,
     uint8_t have_prev = 0;
 
     uint16_t first = 0;
-    if (roll_partial) {
+    if (scope_partial) {
         // Include a neighbour on each side: a segment can cross the clip boundary.
-        int left = (roll_damage.x0 - x0) * (int)(SCOPE_SLOW_ROLL_MAX_POINTS - 1) / width - scope_roll_display_offset - 1;
-        int end = (roll_damage.x1 - x0) * (int)(SCOPE_SLOW_ROLL_MAX_POINTS - 1) / width - scope_roll_display_offset + 3;
+        int left = (scope_damage.x0 - x0) * (int)(SCOPE_SLOW_ROLL_MAX_POINTS - 1) / width - scope_roll_display_offset - 1;
+        int end = (scope_damage.x1 - x0) * (int)(SCOPE_SLOW_ROLL_MAX_POINTS - 1) / width - scope_roll_display_offset + 3;
         if (end <= 0 || left >= count) return;
         if (left > 0) first = (uint16_t)left;
         if (end < count) count = (uint16_t)end;
@@ -6460,7 +6513,7 @@ static void draw_scope_slow_roll_trace(uint8_t ch,
             have_prev = 0;
             continue;
         }
-        int16_t y = roll_partial ? roll_painted.y[ch][display_i] :
+        int16_t y = scope_partial ? scope_painted.y[ch][display_i] :
             scope_scaled_sample_y(ch, scope_slow_roll_raw_at(ch, i), center, (int16_t)gh,
                                   INT16_MIN, INT16_MAX);
         x = (int16_t)(x0 + ((uint32_t)(uint16_t)display_i * width) / (SCOPE_SLOW_ROLL_MAX_POINTS - 1u));
@@ -6574,7 +6627,7 @@ static void draw_scope_immersive(void) {
     const uint16_t grid_bg = D_PLOT;
     uint16_t gx = PLOT_X, gy = PLOT_Y, gw = PLOT_W, gh = PLOT_H;
 
-    if (!roll_partial) {
+    if (!scope_partial) {
         lcd_rect(0, 0, LCD_WIDTH, LCD_HEIGHT, D_BG);
         ui_draw_status_bar("Oscilloscope", D_SCOPE);
     }
@@ -6649,7 +6702,7 @@ static void draw_scope_immersive(void) {
                         scope_hw_ready() ? "Waiting for trigger" : "Starting FPGA", D_MUTED, grid_bg);
     }
 
-    if (!roll_partial) {
+    if (!scope_partial) {
         draw_scope_scale_status(220, D_BG);
         ui_draw_math_menu();
     }
@@ -7814,21 +7867,21 @@ static void ui_render_dispatch(void *ctx) {
     draw_screenshot_overlay((!ui.chrome_visible && ui.mode == UI_MODE_SCOPE) ? RGB565(4, 8, 11) : C_BG);
 }
 
-static void roll_draw_plot(void *ctx) {
+static void scope_draw_plot(void *ctx) {
     (void)ctx;
-    lcd_rect(roll_damage.x0, roll_damage.y0, roll_damage.x1 - roll_damage.x0 + 1,
-             roll_damage.y1 - roll_damage.y0 + 1, D_BG);
+    lcd_rect(scope_damage.x0, scope_damage.y0, scope_damage.x1 - scope_damage.x0 + 1,
+             scope_damage.y1 - scope_damage.y0 + 1, D_BG);
     draw_scope_immersive();
 }
 
-static void roll_draw_damage(void *ctx) {
+static void scope_draw_damage(void *ctx) {
     (void)ctx;
-    if (roll_damage.x0 <= roll_damage.x1)
-        lcd_region(roll_damage.x0, roll_damage.y0, roll_damage.x1, roll_damage.y1, roll_draw_plot, 0);
+    if (scope_damage.x0 <= scope_damage.x1)
+        lcd_region(scope_damage.x0, scope_damage.y0, scope_damage.x1, scope_damage.y1, scope_draw_plot, 0);
 }
 
-static uint8_t roll_can_reuse_scene(void) {
-    if (SCOPE_UI_SAFE_STUB || ui.mode != UI_MODE_SCOPE || !scope_slow_roll_active() ||
+static uint8_t scope_can_reuse_scene(void) {
+    if (SCOPE_UI_SAFE_STUB || ui.mode != UI_MODE_SCOPE ||
         !scope_frame_valid || !ui.running || ui.chrome_visible || ui.overlay != UI_OVERLAY_NONE ||
         ui.softkeys_ms || scope_any_menu_open() || ui_math_menu_visible || scope_fft_src ||
         scope_math_mode || scope_auto_channel_mask || scope_auto_time_active ||
@@ -7842,6 +7895,8 @@ static uint8_t roll_can_reuse_scene(void) {
 static void ui_render_job(ui_render_job_t job) {
     uint32_t start = load_counter_read();
     current_render_job = job;
+    if (ui.mode == UI_MODE_SCOPE && ui.overlay == UI_OVERLAY_NONE && job != UI_RENDER_BATTERY)
+        scope_prepare_fft();
     // Decided before the render and held for its duration: lcd_render()
     // runs the callback twice, once to collect the rectangles and once to
     // fill them, and the two passes have to agree on what they are drawing.
@@ -7853,10 +7908,18 @@ static void ui_render_job(ui_render_job_t job) {
             last_full_scene_key = key;
         }
     }
-    if (job == UI_RENDER_SCOPE_FRAME && roll_can_reuse_scene()) {
-        roll_prepare_damage();
+    if (job == UI_RENDER_SCOPE_FRAME && scope_can_reuse_scene()) {
+        if (scope_slow_roll_active()) {
+            scope_painted.yt_valid = 0;
+            roll_prepare_damage();
+        } else if (ui.scope_display == SCOPE_DISPLAY_YT && !ui.scope_afterglow) {
+            scope_painted.valid = 0;
+            scope_yt_prepare_damage();
+        } else {
+            scope_painted.valid = scope_painted.yt_valid = 0;
+        }
     } else if (job != UI_RENDER_BATTERY) {
-        roll_painted.valid = 0;
+        scope_painted.valid = scope_painted.yt_valid = 0;
     }
     lcd_defer_panel(!SCOPE_UI_SAFE_STUB && ui.mode == UI_MODE_SCOPE && ui.running &&
                     ui.scope_display == SCOPE_DISPLAY_YT &&
@@ -7872,17 +7935,17 @@ static void ui_render_job(ui_render_job_t job) {
         (job == UI_RENDER_LOCAL_CHANGE || job == UI_RENDER_MODE_CONTENT || job == UI_RENDER_FULL);
     uint8_t restart = edit_gap && scope_hw_ring_hold_unfinished();
 #endif
-    lcd_render(roll_partial ? roll_draw_damage : ui_render_dispatch, 0);
+    lcd_render(scope_partial ? scope_draw_damage : ui_render_dispatch, 0);
 #if LEGACY_RING_TRIGGER
     if (edit_gap) lcd_flush_pending();
     if (restart) scope_hw_arm();
 #endif
     ui_last_render_ticks = load_counter_elapsed(start, load_counter_read());
-    if (!roll_partial && (job == UI_RENDER_FULL || job == UI_RENDER_BATTERY ||
+    if (!scope_partial && (job == UI_RENDER_FULL || job == UI_RENDER_BATTERY ||
         (!ui.chrome_visible && (job == UI_RENDER_MODE_CONTENT || job == UI_RENDER_SCOPE_FRAME)))) {
         battery_snapshot_store();
     }
-    roll_partial = 0;
+    scope_partial = 0;
 }
 
 static void ui_render(void) {
@@ -10550,9 +10613,6 @@ static uint8_t ui_handle_keys_math_menu(uint32_t events) {
             case MENU_ITEM_FFT_DISPLAY:
                 if (scope_fft_src == 1 || scope_fft_src == 2) {
                     scope_fft_display = (uint8_t)((scope_fft_display + step + 3) % 3);
-                    for (uint16_t i = 0; i < FFT_SIZE / 2u; ++i) {
-                        fft_history[i] = 0.0f;
-                    }
                 }
                 break;
 
@@ -11507,6 +11567,7 @@ void ui_tick(uint32_t elapsed_ms) {
                 uint16_t interval = (uint16_t)((scope_frame_age_ms + 5u) / 10u);
                 scope_frame_interval_x10ms = interval > 999u ? 999u : interval;
                 scope_frame_age_ms = 0;
+                scope_prepare_fft();
                 
                 bode_sweep_service();
                 if (scope_fft_src == 4u && bode_is_sweeping) {

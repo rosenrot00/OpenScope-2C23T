@@ -18,6 +18,9 @@ static uint32_t *test_reg(uint32_t addr) {
 #include "../src/usb_msc.c"
 
 static uint8_t disk[40u * 1024u * 1024u];
+static uint8_t logo[STOCK_LOGO_MAX_BYTES];
+static unsigned logo_source_reads;
+const uint8_t *fw_update_stock_logo(void) { ++logo_source_reads; return logo; }
 static uint8_t source_data[BOOTLOADER_SIZE];
 static uint8_t readable;
 static uint8_t valid_vectors;
@@ -26,6 +29,7 @@ static uint8_t injected_update_error;
 static fw_update_status_t test_update_status;
 static unsigned writes;
 static unsigned reads;
+static unsigned staged_chunks;
 static unsigned fail_write;
 static unsigned fail_read;
 static uint32_t corrupt_addr;
@@ -40,6 +44,7 @@ static uint8_t remote_dmm_mode;
 static unsigned remote_main_mode_calls;
 static unsigned remote_dmm_mode_calls;
 static uint32_t clock_ticks;
+static uint32_t test_ms;
 static const uint8_t *async_source;
 static uint32_t async_address;
 static unsigned async_steps;
@@ -88,6 +93,7 @@ w25q_write_status_t w25q_write_sector_poll(void) {
 }
 uint8_t w25q_write_sector_busy(void) { return async_steps != 0; }
 uint32_t board_wall_cycles(void) { return clock_ticks; }
+uint32_t board_millis(void) { return test_ms; }
 void delay_ms(uint32_t ms) { (void)ms; }
 void fw_update_status(fw_update_status_t *status) {
     *status = test_update_status;
@@ -101,12 +107,19 @@ void fw_update_staging_failed(void) {
     }
 }
 uint8_t fw_update_request_apply(void) { return 0; }
-void fw_update_note_file(uint32_t base_lba, uint32_t size) {
+uint8_t fw_update_note_file(uint32_t base_lba, uint32_t size, fw_logo_backup_fn backup, const void *storage) {
+    if (HW_TARGET_HW40 && size > 256u * 1024u && !backup(storage)) {
+        test_update_status.state = FW_UPDATE_STATE_ERROR;
+        test_update_status.error = FW_UPDATE_ERR_LOGO_BACKUP;
+        return 0;
+    }
     test_update_status.state = FW_UPDATE_STATE_STAGING;
     test_update_status.base_lba = base_lba;
     test_update_status.expected_size = size;
+    return 1;
 }
 void fw_update_usb_data(uint32_t lba, uint16_t sector_offset, const uint8_t *data, uint16_t len) {
+    ++staged_chunks;
     (void)lba; (void)sector_offset; (void)data; (void)len;
     if (injected_update_error) {
         test_update_status.state = FW_UPDATE_STATE_ERROR;
@@ -156,13 +169,17 @@ static raw_fat_volume_t setup(uint16_t sector_bytes, uint8_t type, uint8_t spc) 
     usb_suspended = 0;
     async_steps = async_starts = 0;
     clock_ticks = 0;
+    test_ms = msc_update_quiet_since_ms = 0;
+    logo_source_reads = 0;
     raw_write_loaded = raw_write_dirty = raw_write_failed = 0;
     raw_update_scan_pending = raw_update_streaming = msc_update_candidate = 0;
+    logo_update_write_protect = 0;
     readable = valid_vectors = 1;
     update_busy = corrupt_pending = saw_completion = last_progress = 0;
     injected_update_error = FW_UPDATE_ERR_NONE;
     fw_update_clear();
     writes = fail_write = fail_read = 0;
+    staged_chunks = 0;
     for (unsigned i = 0; i < sizeof(source_data); ++i) source_data[i] = (uint8_t)(i * 31u);
     uint32_t clusters = type == FAT_TYPE_12 ? 600u : (type == FAT_TYPE_16 ? 4200u : 66000u);
     // FAT32 uses a small synthetic BPB but enough clusters to select the type.
@@ -404,7 +421,7 @@ static void test_storage_busy(void) {
     assert(disk[fat.root_lba * fat.bytes_per_sector + 32] == 0);
     assert(REG32(0xE000E180u) == 1u << 20 && REG32(NVIC_ISER0) == 1u << 20);
     raw_update_scan_pending = 1;
-    msc_update_idle_ms = MSC_UPDATE_IDLE_APPLY_MS;
+    test_ms = MSC_UPDATE_IDLE_APPLY_MS;
     usb_msc_poll();
     assert(raw_update_scan_pending);
     msc_state = MSC_IDLE;
@@ -855,7 +872,107 @@ static void test_update_slot_reused(void) {
     assert(entry[0] == 0xE5 && test_fat_entry(&fat, 0, 5) == 6);
 }
 
+static void test_logo(uint16_t bps, uint8_t type) {
+    raw_fat_volume_t fat = setup(bps, type, 1);
+    uint8_t *root = disk + fat.root_lba * bps;
+    memset(logo, 0, sizeof(logo));
+    memcpy(logo, "BM", 2);
+    put_le32(logo + 2, sizeof(logo)); put_le32(logo + 10, 72);
+    put_le32(logo + 14, 40); put_le32(logo + 18, 320); put_le32(logo + 22, (uint32_t)-240);
+    put_le16(logo + 26, 1); put_le16(logo + 28, 16); put_le32(logo + 30, 3);
+    put_le32(logo + 54, 0xf800); put_le32(logo + 58, 0x07e0); put_le32(logo + 62, 0x001f);
+    for (unsigned i = 72; i < sizeof(logo); ++i) logo[i] = (uint8_t)(i + (i >> 8));
+    put_le32(logo + 10, UINT32_MAX);
+    assert(!raw_fat_backup_stock_logo(&fat) && !writes);
+    put_le32(logo + 10, 72);
+    fail_write = 1;
+    assert(!raw_fat_backup_stock_logo(&fat) && !root[32] && !logo_update_write_protect);
+    fail_write = 0;
+    for (uint8_t copy = 0; copy < fat.fat_count; ++copy)
+        assert(raw_fat_write_entry_copy(&fat, copy, 5, 0x0fffffffu)); // fragment the free space
+    assert(raw_fat_backup_stock_logo(&fat) && logo_update_write_protect);
+    assert(!memcmp(root + 32, stock_logo_sfn, 11) && !root[64]);
+    check_file(&fat, root + 32, logo, sizeof(logo));
+    logo_update_write_protect = 0;
+    unsigned before = writes;
+    uint32_t first = raw_fat_entry_cluster(&fat, root + 32);
+    corrupt_addr = raw_fat_cluster_lba(&fat, first) * bps; corrupt_pending = 1;
+    logo_source_reads = 0;
+    assert(raw_fat_backup_stock_logo(&fat) && corrupt_pending && writes == before && !logo_source_reads);
+    corrupt_pending = 0;
+    fail_read = reads + 1;
+    assert(!raw_fat_backup_stock_logo(&fat) && writes == before);
+}
+
+static void test_logo_retry(void) {
+    raw_fat_volume_t fat = setup(4096, FAT_TYPE_12, 1);
+    uint8_t *root = disk + fat.root_lba * 4096u;
+    assert(stock_logo_bmp_size(logo) == sizeof(logo));
+    corrupt_addr = raw_fat_cluster_lba(&fat, 2) * 4096u;
+    corrupt_pending = 1;
+    assert(!raw_fat_backup_stock_logo(&fat) && !logo_update_write_protect && !root[32]);
+    assert(raw_fat_backup_stock_logo(&fat));
+    unsigned before = writes;
+
+    // A retry may happen now that staging overwrote the internal logo.
+    logo_update_write_protect = 0;
+    logo_source_reads = 0;
+    logo[0] ^= 1u;
+    assert(raw_fat_backup_stock_logo(&fat) && writes == before && !logo_source_reads);
+    logo_update_write_protect = 0;
+    memcpy(root + 64, root + 32, 32);
+    memcpy(root + 64, "LOGO2C~1BMP", 11);
+    test_put_lfn(root + 32, "logo2c23.bmp", root + 64);
+    root[96] = 0;
+    assert(raw_fat_backup_stock_logo(&fat) && writes == before && !logo_source_reads);
+    root[32] = 0; // No backup: the now invalid internal source must stop staging.
+    assert(!raw_fat_backup_stock_logo(&fat) && writes == before);
+    assert(logo_source_reads == 1);
+    logo[0] ^= 1u;
+}
+
+static void test_update_quiet_clock(void) {
+    (void)setup(4096, FAT_TYPE_12, 1);
+    usb_ready = usb_configured = 1;
+    msc_discard_status = MSC_CSW_OK;
+    msc_write_changed = 1;
+    test_ms = UINT32_MAX - 400u;
+    msc_finish_write();
+    msc_state = MSC_IDLE;
+    for (unsigned poll = 0; poll < 1100; ++poll) usb_msc_poll();
+    test_ms += 999;
+    usb_msc_poll();
+    assert(raw_update_scan_pending);
+    ++test_ms;
+    usb_msc_poll();
+    assert(!raw_update_scan_pending);
+}
+
+static void test_logo_no_space(void) {
+    raw_fat_volume_t fat = setup(512, FAT_TYPE_12, 1);
+    uint32_t addr = fat.root_lba * 512u + 32u;
+    // Keep the BIN and consume all other clusters. setup() leaves the source logo intact.
+    assert(stock_logo_bmp_size(logo) == sizeof(logo));
+    memset(disk + fat.fat_lba * 512u, 0xff, fat.sectors_per_fat * fat.fat_count * 512u);
+    assert(raw_fat_export_entry(addr, "F2C23T  BIN", 2, 262145));
+    test_link_chain(&fat, 2, 513);
+    unsigned before = writes;
+    assert(!raw_fat_backup_stock_logo(&fat) && writes == before && !logo_update_write_protect);
+    if (HW_TARGET_HW40) {
+        raw_fat_scan_and_stage_update();
+        assert(test_update_status.error == FW_UPDATE_ERR_LOGO_BACKUP && !staged_chunks);
+        assert(!msc_update_candidate && !memcmp(disk + addr, "F2C23T  BIN", 11) && writes == before);
+    }
+}
+
 int main(void) {
+    test_logo(4096, FAT_TYPE_12);
+    test_logo(512, FAT_TYPE_12);
+    test_logo(512, FAT_TYPE_16);
+    test_logo(512, FAT_TYPE_32);
+    test_logo_no_space();
+    test_logo_retry();
+    test_update_quiet_clock();
     test_update_slot_reused();
     // 4096-byte sectors as on the device; the LFN entries straddle a flash sector.
     test_update_delete_frees_space(4096, FAT_TYPE_12, 60, 126);

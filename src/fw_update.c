@@ -1,4 +1,5 @@
 #include "fw_update.h"
+#include "stock_logo.h"
 
 #include "app_config.h"
 #include "board.h"
@@ -19,7 +20,7 @@ enum {
     // handler right after the vector table. The other hardware target's slot
     // starts 4 KiB away, so this window tells the two apart.
     FW_RESET_WINDOW_BYTES = 0x1000u,
-    FW_PAGE_SIZE = 2048u,
+    FW_PAGE_SIZE = INTERNAL_FLASH_PAGE_BYTES,
     FW_SECTOR_SIZE = 512u,
     FW_SECTORS_PER_PAGE = FW_PAGE_SIZE / FW_SECTOR_SIZE,
     FW_MAX_SIZE = APP_FLASH_SIZE_BYTES,
@@ -58,6 +59,7 @@ enum {
     FW_APPLY_DELAY_LOOPS = 5,
 };
 
+
 // Every register goes through REG32 so the host test can model the flash.
 #define FLASH_REG(addr, bank1_offset) \
     REG32(FLASH_R_BASE + (bank1_offset) + \
@@ -75,6 +77,7 @@ static uint8_t fw_apply_delay_loops;
 static volatile uint32_t fw_expected_size;
 static uint32_t fw_stage_base_lba;
 static uint8_t fw_stage_started;
+static uint8_t fw_logo_verified;
 static uint8_t fw_stage_pages[FW_STAGE_PAGE_BYTES];
 static uint8_t fw_stage_sectors[FW_STAGE_SECTOR_BYTES];
 static uint8_t fw_page_buffer[FW_PAGE_SIZE];
@@ -397,6 +400,11 @@ static uint8_t fw_stage_write(uint32_t offset, const uint8_t *data, uint16_t len
         fw_set_error(FW_UPDATE_ERR_RANGE);
         return 0;
     }
+    // Unannounced/out-of-order transfers must not bypass the file preflight.
+    if (!fw_logo_verified && stock_logo_touched(FW_STAGE_BASE + offset, len)) {
+        fw_set_error(FW_UPDATE_ERR_LOGO_BACKUP);
+        return 0;
+    }
 
     while (len) {
         uint32_t sector = offset / FW_SECTOR_SIZE;
@@ -468,6 +476,10 @@ uint8_t fw_update_request_apply(void) {
         fw_expected_size >= FW_MIN_SIZE &&
         fw_expected_size <= FW_MAX_SIZE &&
         fw_status.bytes >= fw_expected_size) {
+        if (!fw_logo_verified && stock_logo_touched(FW_APP_BASE, fw_expected_size)) {
+            fw_set_error(FW_UPDATE_ERR_LOGO_BACKUP);
+            return 0;
+        }
         fw_apply_requested = 1;
         fw_apply_delay_loops = FW_APPLY_DELAY_LOOPS;
         fw_status.state = FW_UPDATE_STATE_APPLYING;
@@ -493,20 +505,32 @@ static void fw_update_note_file_size(uint32_t size) {
     }
 }
 
-void fw_update_note_file(uint32_t base_lba, uint32_t size) {
+const uint8_t *fw_update_stock_logo(void) {
+    return (const uint8_t *)(uintptr_t)STOCK_LOGO_BASE;
+}
+
+uint8_t fw_update_note_file(uint32_t base_lba, uint32_t size, fw_logo_backup_fn backup, const void *storage) {
     if (size < FW_MIN_SIZE || size > FW_MAX_SIZE) {
         if (size) {
             fw_set_error(FW_UPDATE_ERR_RANGE);
         }
-        return;
+        return 0;
+    }
+    if (fw_status.state == FW_UPDATE_STATE_APPLYING) return 0;
+    fw_logo_verified = 0;
+    if (stock_logo_touched(FW_STAGE_BASE, size) || stock_logo_touched(FW_APP_BASE, size)) {
+        if (!backup || !backup(storage)) {
+            fw_set_error(FW_UPDATE_ERR_LOGO_BACKUP);
+            return 0;
+        }
+        fw_logo_verified = 1;
     }
     if (base_lba && (!fw_stage_started || fw_stage_base_lba != base_lba)) {
-        if (fw_status.state != FW_UPDATE_STATE_APPLYING) {
-            fw_expected_size = size;
-            fw_stage_reset(base_lba);
-        }
+        fw_expected_size = size;
+        fw_stage_reset(base_lba);
     }
     fw_update_note_file_size(size);
+    return fw_status.state != FW_UPDATE_STATE_ERROR;
 }
 
 void fw_update_staging_failed(void) {
@@ -523,6 +547,7 @@ void fw_update_clear(void) {
     fw_apply_delay_loops = 0;
     fw_expected_size = 0;
     fw_stage_started = 0;
+    fw_logo_verified = 0;
     fw_stage_base_lba = 0;
     fw_sector_release();
     fw_status.state = FW_UPDATE_STATE_IDLE;

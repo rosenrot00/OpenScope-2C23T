@@ -20,6 +20,7 @@ enum {
     FW_UPDATE_ERR_ORDER,
     // Not charging and too little charge left to finish flashing safely.
     FW_UPDATE_ERR_BATTERY,
+    FW_UPDATE_ERR_LOGO_BACKUP,
 };
 
 typedef struct {
@@ -32,7 +33,9 @@ typedef struct {
 } fw_update_status_t;
 
 void fw_update_usb_data(uint32_t lba, uint16_t sector_offset, const uint8_t *data, uint16_t len);
-void fw_update_note_file(uint32_t base_lba, uint32_t size);
+typedef uint8_t (*fw_logo_backup_fn)(const void *storage);
+const uint8_t *fw_update_stock_logo(void);
+uint8_t fw_update_note_file(uint32_t base_lba, uint32_t size, fw_logo_backup_fn backup, const void *storage);
 uint8_t fw_update_request_apply(void);
 // Report a failed transfer without overwriting a more specific flash error.
 void fw_update_staging_failed(void);

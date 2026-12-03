@@ -9,7 +9,8 @@ page.
 | Bootloader | `0x08000000`–`0x08008000` | `0x08000000`–`0x08007000` |
 | Application slot | `0x08008000`–`0x08040000` (224 KiB) | `0x08007000`–`0x08080000` (484 KiB) |
 | Update staging | `0x08040000`–`0x08078000` | `0x08080000`–`0x080F9000` |
-| Spare | `0x08078000`–`0x080FF000` | `0x080F9000`–`0x080FF000` |
+| Stock boot logo (BMP, end exclusive) | `0x080C0000`–`0x080E5848` | Same; overlaps the staging slot |
+| Spare (whole erase pages) | `0x08078000`–`0x080C0000`, `0x080E6000`–`0x080FF000` | `0x080F9000`–`0x080FF000` |
 | Stock config page (read only) | `0x080FF000`–`0x080FF800` | `0x080FF000`–`0x080FF800` |
 | Settings page | `0x080FF800`–`0x08100000` | `0x080FF800`–`0x08100000` |
 
@@ -17,6 +18,18 @@ page.
 target; the build passes them to the code as `APP_BASE_ADDR`,
 `APP_FLASH_SIZE_BYTES` and `FW_STAGE_BASE_ADDR`. The staging area is always the
 same size as the application slot, because it has to hold a complete image.
+
+Stock 2.0.2 and 2.1.0 import `logo2c23.bmp` from the root of the W25Q drive
+before displaying the internal logo. The OpenScope updater checks the erase
+pages for the actual image length in both slots. At exactly 256 KiB on HW4.0,
+staging ends before the logo; even one more byte requires a verified W25Q
+backup before staging begins. The legacy slots do not currently reach it.
+If a file named `logo2c23.bmp` already exists, OpenScope trusts it without reading
+the file contents or the internal logo. Otherwise it reads the internal BMP and
+verifies the new copy byte for byte before publishing it. If a failed update has
+already overwritten the internal logo, it can be retried with the existing W25Q
+copy. For an already affected HW4.0 unit see the
+[tested stock recovery procedure](https://github.com/rosenrot00/OpenScope-2C23T/issues/61).
 
 On legacy hardware, when there are no valid OpenScope settings, the loader
 checks stock 2.0.2 config words 0 and 65 for `0x12345678` and `0x12345679`.

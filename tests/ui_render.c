@@ -389,8 +389,9 @@ static void test_dense_trace(void) {
     scope_frame_valid=0;
 }
 
-static void check_roll_pixels(int partial) {
+static unsigned check_scope_pixels(int partial) {
     ui_render_job(UI_RENDER_SCOPE_FRAME);
+    unsigned width = dirty_count ? dirty_rects[0].x1 - dirty_rects[0].x0 + 1u : 0;
     if (partial) {
         assert(dirty_count <= 1);
         if (dirty_count) assert(dirty_rects[0].y0 >= PLOT_Y && dirty_rects[0].y1 < PLOT_Y + PLOT_H);
@@ -402,13 +403,14 @@ static void check_roll_pixels(int partial) {
     lcd_render(ui_render_dispatch, 0);
     for (unsigned i = 0; i < LCD_WIDTH * LCD_HEIGHT; ++i) {
         if (previous_frame[i] != frame_buffer[i]) {
-            fprintf(stderr, "Roll mismatch at %u,%u: %x != %x, count=%u offset=%d damage=%d,%d..%d,%d\n",
+            fprintf(stderr, "Scope mismatch at %u,%u: %x != %x, count=%u offset=%d damage=%d,%d..%d,%d\n",
                     i % LCD_WIDTH, i / LCD_WIDTH, previous_frame[i], frame_buffer[i], scope_slow_roll_count,
-                    scope_roll_display_offset, roll_damage.x0, roll_damage.y0, roll_damage.x1, roll_damage.y1);
+                    scope_roll_display_offset, scope_damage.x0, scope_damage.y0, scope_damage.x1, scope_damage.y1);
             break;
         }
     }
     assert(!memcmp(previous_frame, frame_buffer, sizeof(previous_frame)));
+    return width;
 }
 
 // The hardware snapshot presents the ring in chronological order to the UI.
@@ -436,41 +438,41 @@ static void test_roll_damage(void) {
     scope_measure_visible = 1;
     scope_measure_mask[0] = scope_measure_mask[1] = scope_measure_bit(SCOPE_MEASURE_VPP);
     scope_slow_roll_count = scope_slow_roll_seq = 0;
-    roll_painted.valid = 0;
+    scope_painted.valid = 0;
     for (unsigned i = 0; i < SCOPE_SLOW_ROLL_MAX_POINTS + 27; ++i) {
         append_roll_snapshot_point(i % 31 ? 75 + i % 110 : 255, 170 - i % 85);
         if (i % 9 == 0 || i == SCOPE_SLOW_ROLL_MAX_POINTS - 1) {
             scope_min_raw[0] = i % 2 ? 0 : 75;
-            check_roll_pixels(i != 0);
+            check_scope_pixels(i != 0);
         }
     }
-    check_roll_pixels(1);
-    check_roll_pixels(1); // Same displayed history and measurements, no LCD window.
-    assert(roll_damage.x1 < roll_damage.x0);
+    check_scope_pixels(1);
+    check_scope_pixels(1); // Same displayed history and measurements, no LCD window.
+    assert(scope_damage.x1 < scope_damage.x0);
     for (int offset = -57; offset <= 57; offset += 114) {
         scope_roll_display_offset = offset;
-        check_roll_pixels(1);
+        check_scope_pixels(1);
         append_roll_snapshot_point(16, 225);
-        check_roll_pixels(1);
+        check_scope_pixels(1);
     }
     ui.running = 0;
-    check_roll_pixels(0); // HOLD replaces ROLL in the footer.
+    check_scope_pixels(0); // HOLD replaces ROLL in the footer.
     ui.running = 1;
-    check_roll_pixels(0);
+    check_scope_pixels(0);
     append_roll_snapshot_point(130, 125);
     ui_render_job(UI_RENDER_BATTERY); // Header-only updates preserve the last painted plot.
-    check_roll_pixels(1);
+    check_scope_pixels(1);
     ui_render_job(UI_RENDER_LOCAL_CHANGE);
-    check_roll_pixels(0);
+    check_scope_pixels(0);
     // A flat input still extends to the new point; it does not repaint the grid.
     ui.scope_timebase = SCOPE_TIMEBASE_COUNT - 1;
     scope_roll_display_offset = 0;
     scope_slow_roll_count = 0;
     append_roll_snapshot_point(128, 128);
-    check_roll_pixels(0);
+    check_scope_pixels(0);
     append_roll_snapshot_point(128, 128);
-    check_roll_pixels(1);
-    assert(roll_damage.x0 == roll_x(0) && roll_damage.x1 == roll_x(1));
+    check_scope_pixels(1);
+    assert(scope_damage.x0 == roll_x(0) && scope_damage.x1 == roll_x(1));
 }
 
 // Slow roll repaints only a damage rectangle. Since the trigger tag moves off
@@ -503,13 +505,13 @@ static void test_roll_trigger_tag_follows_pills(void) {
     scope_min_raw[1] = 100; scope_max_raw[1] = 120;
     scope_slow_roll_count = scope_slow_roll_seq = 0;
     scope_roll_display_offset = 0;
-    roll_painted.valid = 0;
+    scope_painted.valid = 0;
     for (unsigned i = 0; i < POINTS; ++i) {
         append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
     }
-    check_roll_pixels(0); // first frame paints everything
+    check_scope_pixels(0); // first frame paints everything
     append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
-    check_roll_pixels(1); // nothing but the new tail changes
+    check_scope_pixels(1); // nothing but the new tail changes
 
     scope_max_raw[1] = 255; // CH2 Vpp and Vmax become "CLIP": the pills get narrower
     append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
@@ -625,6 +627,76 @@ static void test_scope_status_scale(void) {
     test_usb = test_charging = gen_running = 0;
 }
 
+static void setup_block_scope(void) {
+    ui.mode = UI_MODE_SCOPE;
+    ui.overlay = UI_OVERLAY_NONE;
+    ui.chrome_visible = ui.softkeys_ms = 0;
+    ui.scope_display = SCOPE_DISPLAY_YT;
+    ui.scope_timebase = 12;
+    ui.scope_afterglow = 0;
+    scope_clear_menus();
+    scope_ch_enabled[0] = scope_ch_enabled[1] = 1;
+    scope_hide_traces = scope_math_mode = scope_fft_src = 0;
+    ui.scope_cursor_mode = SCOPE_CURSOR_TIME;
+    ui.scope_trigger_mode = SCOPE_TRIGGER_AUTO;
+    scope_trigger_locked = 0;
+    scope_measure_visible = 1;
+    scope_measure_mask[0] = scope_measure_mask[1] = scope_measure_bit(SCOPE_MEASURE_VPP);
+    scope_frame_valid = ui.running = 1;
+    memset(scope_samples, 128, sizeof(scope_samples));
+    scope_trace_invalidate();
+    ui_render_job(UI_RENDER_MODE_CONTENT);
+}
+
+static void test_block_damage(void) {
+    setup_block_scope();
+    scope_compute_stats();
+    check_scope_pixels(0);
+    assert(!check_scope_pixels(1));
+
+    uint16_t center = scope_capture_window_start() + scope_visible_sample_count() / 2u;
+    scope_samples[2u * center] += 15;
+    scope_samples[2u * center + 1u] -= 15;
+    ++scope_frame_id;
+    unsigned width = check_scope_pixels(1);
+    assert(width && width < 25);
+
+    scope_samples[2u * center] = 255; // measurement pill changes to CLIP
+    ++scope_frame_id;
+    scope_compute_stats();
+    assert(check_scope_pixels(1));
+    assert(!check_scope_pixels(1));
+
+    ui.running = 0; // SINGLE/HOLD must refresh the scale bar.
+    check_scope_pixels(0);
+}
+
+static void test_fft_history_per_capture(void) {
+    setup_block_scope();
+    for (unsigned i = 0; i < SCOPE_SAMPLE_COUNT; ++i)
+        scope_samples[2u * i] = ((i / 8u) & 1u) ? 180 : 80;
+    scope_fft_src = 1;
+    scope_fft_display = 0;
+    ui_render_job(UI_RENDER_SCOPE_FRAME);
+    unsigned peak = fft_result.peak;
+    float ref = fft_history[peak];
+    assert(ref > 0);
+    scope_fft_display = 1;
+    ui_render_job(UI_RENDER_SCOPE_FRAME);
+    assert(fft_history[peak] == 0.25f * ref);
+    memcpy(previous_frame, frame_buffer, sizeof(previous_frame));
+    ui_render_job(UI_RENDER_SCOPE_FRAME);
+    assert(fft_history[peak] == 0.25f * ref);
+    assert(!memcmp(previous_frame, frame_buffer, sizeof(previous_frame)));
+    ++scope_frame_id;
+    scope_prepare_fft();
+    assert(fft_history[peak] == 0.4375f * ref);
+
+    ui.running = 0;
+    ui_render_job(UI_RENDER_SCOPE_FRAME);
+    assert(fft_history[peak] == 0.4375f * ref);
+}
+
 int main(void) {
     test_held_arrow_does_not_race_through_meter_modes();
     test_menu_back_to_same_tool_keeps_state();
@@ -643,6 +715,8 @@ int main(void) {
     test_roll_trigger_tag_follows_pills();
     test_scope_measure_softkey_layout();
     test_scope_status_scale();
+    test_block_damage();
+    test_fft_history_per_capture();
     printf("UI rendering: bars, headers, trigger, roll pixel equivalence and dirty coverage passed (HW4=%d)\n", HW_TARGET_HW40);
     return 0;
 }

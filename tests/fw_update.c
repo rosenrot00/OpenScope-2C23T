@@ -263,10 +263,16 @@ static void make_image(uint8_t *image, uint32_t size) {
 
 // Feed the image the way raw_fat_stage_update_file does: announce the file,
 // then hand over one FAT sector at a time, in order.
+static unsigned backup_calls;
+static uint8_t backup_probe(const void *result) {
+    ++backup_calls;
+    return result != NULL;
+}
+
 static void feed_image(const uint8_t *image, uint32_t size, uint32_t fat_sector) {
     uint32_t offset = 0;
 
-    fw_update_note_file(STAGE_LBA, size);
+    assert(fw_update_note_file(STAGE_LBA, size, backup_probe, image));
     while (offset < size) {
         uint32_t chunk = size - offset;
         if (chunk > fat_sector) {
@@ -408,7 +414,7 @@ static void test_partial_sector_is_rejected(void) {
 
     make_image(image, size);
     flash_reset();
-    fw_update_note_file(STAGE_LBA, size);
+    assert(fw_update_note_file(STAGE_LBA, size, NULL, NULL));
     fw_update_usb_data(STAGE_LBA, 0, &image[0], 512u);
     fw_update_usb_data(STAGE_LBA + 1u, 0, &image[512], 256u); // short
     fw_update_usb_data(STAGE_LBA + 2u, 0, &image[1024], 512u);
@@ -418,7 +424,7 @@ static void test_partial_sector_is_rejected(void) {
 
     // The same bytes delivered in two halves of one sector are fine.
     flash_reset();
-    fw_update_note_file(STAGE_LBA, size);
+    assert(fw_update_note_file(STAGE_LBA, size, NULL, NULL));
     fw_update_usb_data(STAGE_LBA, 0, &image[0], 512u);
     fw_update_usb_data(STAGE_LBA + 1u, 0, &image[512], 256u);
     fw_update_usb_data(STAGE_LBA + 1u, 256u, &image[768], 256u);
@@ -479,13 +485,13 @@ static void test_size_limits(void) {
 
     make_image(image, 8192u);
     flash_reset();
-    fw_update_note_file(STAGE_LBA, (uint32_t)STAGE_BYTES + 2048u);
+    fw_update_note_file(STAGE_LBA, (uint32_t)STAGE_BYTES + 2048u, NULL, NULL);
     fw_update_status(&status);
     assert(status.state == FW_UPDATE_STATE_ERROR);
     assert(status.error == FW_UPDATE_ERR_RANGE);
 
     flash_reset();
-    fw_update_note_file(STAGE_LBA, 4096u);
+    fw_update_note_file(STAGE_LBA, 4096u, NULL, NULL);
     fw_update_status(&status);
     assert(status.state == FW_UPDATE_STATE_ERROR);
     assert(status.error == FW_UPDATE_ERR_RANGE);
@@ -556,6 +562,27 @@ static void test_busy_timeout(void) {
 }
 
 int main(void) {
+    const uint32_t until_logo = STOCK_LOGO_BASE - FW_STAGE_BASE;
+    uint8_t sector[512];
+    make_image(sector, sizeof(sector));
+    flash_reset();
+    assert(stock_logo_touched(STOCK_LOGO_BASE + STOCK_LOGO_MAX_BYTES, 1));
+    assert(!stock_logo_touched(STOCK_LOGO_BASE + 0x26000u, 1));
+    assert(fw_update_note_file(STAGE_LBA, until_logo < FW_MAX_SIZE ? until_logo : FW_MAX_SIZE,
+                               backup_probe, NULL));
+    assert(!backup_calls && !erase_count && !program_count);
+    if (until_logo < FW_MAX_SIZE) {
+        flash_reset();
+        assert(!fw_update_note_file(STAGE_LBA, until_logo + 1, backup_probe, NULL));
+        assert(backup_calls == 1 && fw_status.error == FW_UPDATE_ERR_LOGO_BACKUP);
+        fw_update_usb_data(STAGE_LBA, 0, sector, sizeof(sector));
+        assert(!erase_count && !program_count && !fw_update_request_apply());
+        fw_update_clear();
+        fw_update_usb_data(STAGE_LBA, 0, sector, sizeof(sector));
+        unsigned before = erase_count;
+        fw_update_usb_data(STAGE_LBA + until_logo / 512u, 0, sector, sizeof(sector));
+        assert(erase_count == before && fw_status.error == FW_UPDATE_ERR_LOGO_BACKUP);
+    }
     test_busy_timeout();
     uint8_t seen[PAGE_SIZE / 2u] = {0};
     for (uint32_t pos = 0; pos < PAGE_SIZE; pos += 2u) {

@@ -6,6 +6,7 @@
 #include "fw_update.h"
 #include "hw.h"
 #include "screenshot.h"
+#include "stock_logo.h"
 #include "ui.h"
 #include "w25q.h"
 
@@ -157,7 +158,8 @@ static uint8_t msc_discard_status;
 static uint8_t msc_root_shadow[MSC_SECTOR_SIZE];
 static uint8_t msc_update_candidate;
 static uint8_t msc_unit_attention;
-static uint16_t msc_update_idle_ms;
+static volatile uint8_t logo_update_write_protect;
+static uint32_t msc_update_quiet_since_ms;
 static uint32_t msc_disk_sectors;
 static uint8_t raw_write_sector[MSC_SECTOR_SIZE];
 static uint32_t raw_write_lba;
@@ -802,6 +804,8 @@ static uint8_t raw_fat_find_update_file(const raw_fat_volume_t *fat, raw_fat_fil
     return 0;
 }
 
+static uint8_t raw_fat_backup_stock_logo(const void *storage);
+
 static uint8_t raw_fat_stage_update_file(const raw_fat_volume_t *fat, const raw_fat_file_t *file) {
     uint8_t *sector = msc_root_shadow;
     uint32_t cluster = file->first_cluster;
@@ -811,7 +815,7 @@ static uint8_t raw_fat_stage_update_file(const raw_fat_volume_t *fat, const raw_
     fw_update_status_t status;
 
     fw_update_clear();
-    fw_update_note_file(RAW_UPDATE_STAGE_BASE_LBA, file->size);
+    if (!fw_update_note_file(RAW_UPDATE_STAGE_BASE_LBA, file->size, raw_fat_backup_stock_logo, fat)) return 0;
     while (remaining && cluster >= 2u && !raw_fat_cluster_is_eoc(fat, cluster) && guard++ < 4096u) {
         uint32_t lba = raw_fat_cluster_lba(fat, cluster);
         for (uint8_t i = 0; i < fat->sectors_per_cluster && remaining; ++i) {
@@ -1305,6 +1309,17 @@ uint8_t usb_msc_store_screenshot(void) {
 }
 
 // Read each FAT sector once instead of issuing an SPI read per cluster.
+static uint8_t raw_fat_geometry_valid(const raw_fat_volume_t *fat) {
+    uint32_t sectors = w25q_capacity_bytes() / fat->bytes_per_sector;
+    if (fat->part_lba >= sectors || fat->total_sectors > sectors - fat->part_lba ||
+        fat->fat_lba < fat->part_lba || fat->fat_lba >= fat->data_lba ||
+        fat->data_lba > fat->part_lba + fat->total_sectors ||
+        fat->sectors_per_fat > (fat->data_lba - fat->fat_lba) / fat->fat_count) return 0;
+    uint32_t count = raw_fat_cluster_count(fat);
+    uint32_t end = raw_fat_entry_offset(fat, count + 1u) + (fat->type == FAT_TYPE_32 ? 4u : 2u);
+    return count && end <= fat->sectors_per_fat * fat->bytes_per_sector;
+}
+
 uint8_t usb_msc_storage_free_kb(uint32_t *free_kb, uint32_t *total_kb) {
     raw_fat_volume_t fat;
     uint32_t last_cluster;
@@ -1320,10 +1335,7 @@ uint8_t usb_msc_storage_free_kb(uint32_t *free_kb, uint32_t *total_kb) {
         usb_msc_storage_end();
         return 0;
     }
-    uint32_t sectors = w25q_capacity_bytes() / fat.bytes_per_sector;
-    if (fat.part_lba >= sectors || fat.total_sectors > sectors - fat.part_lba ||
-        fat.fat_lba < fat.part_lba || fat.fat_lba >= fat.data_lba ||
-        fat.sectors_per_fat > fat.data_lba - fat.fat_lba) {
+    if (!raw_fat_geometry_valid(&fat)) {
         usb_msc_storage_end();
         return 0;
     }
@@ -1331,12 +1343,6 @@ uint8_t usb_msc_storage_free_kb(uint32_t *free_kb, uint32_t *total_kb) {
     cluster_bytes = (uint32_t)fat.bytes_per_sector * fat.sectors_per_cluster;
     last_cluster = total_clusters + 1u;
     uint16_t entry_width = fat.type == FAT_TYPE_32 ? 4u : 2u;
-    if (!total_clusters ||
-        raw_fat_entry_offset(&fat, last_cluster) + entry_width >
-            fat.sectors_per_fat * fat.bytes_per_sector) {
-        usb_msc_storage_end();
-        return 0;
-    }
     for (uint32_t cluster = 2; cluster <= last_cluster; ++cluster) {
         uint32_t offset = raw_fat_entry_offset(&fat, cluster);
         uint32_t sector = fat.fat_lba + offset / fat.bytes_per_sector;
@@ -1520,6 +1526,138 @@ static uint8_t raw_fat_export_entry(uint32_t addr, const char name[11],
     put_le32(entry + 28, size);
     return raw_storage_write_bytes(addr, entry, sizeof(entry)) &&
         w25q_read(addr, verify, sizeof(verify)) && buf_equal(entry, verify, sizeof(entry));
+}
+
+static const char stock_logo_sfn[] = "LOGO2C23BMP";
+
+static uint32_t stock_logo_bmp_size(const uint8_t *p) {
+    uint32_t size = le32_at(p + 2), pixels = le32_at(p + 10), dib = le32_at(p + 14);
+    uint32_t width = le32_at(p + 18), compression = le32_at(p + 30);
+    int32_t height = (int32_t)le32_at(p + 22);
+    if (le16_at(p) != 0x4d42u || size > STOCK_LOGO_MAX_BYTES || pixels > size ||
+        pixels < 54u || dib < 40u || dib > pixels - 14u || (pixels & 1u) ||
+        !width || width > 320u || !height || height < -240 || height > 240 ||
+        le16_at(p + 26) != 1 || le16_at(p + 28) != 16) return 0;
+    if (compression && (compression != 3u || pixels < 66u || le32_at(p + 54) != 0xf800u ||
+        le32_at(p + 58) != 0x07e0u || le32_at(p + 62) != 0x001fu)) return 0;
+    uint32_t rows = (uint32_t)(height < 0 ? -height : height);
+    return ((width * 2u + 3u) & ~3u) * rows <= size - pixels ? size : 0;
+}
+
+typedef struct {
+    uint32_t addr, next_end;
+    uint8_t existing, original;
+} logo_dir_slot_t;
+
+// "logo2c23.bmp" fits in one VFAT entry even if the host chose another alias.
+static uint8_t logo_lfn(const uint8_t *entry) {
+    static const uint8_t offsets[] = {1,3,5,7,9,14,16,18,20,22,24,28,30};
+    static const char name[] = "LOGO2C23.BMP";
+    if (entry[0] != 0x41u) return 0;
+    for (unsigned i = 0; i < sizeof(name); ++i) {
+        uint16_t ch = le16_at(entry + offsets[i]);
+        if (ch > 127u || ascii_upper((uint8_t)ch) != (uint8_t)name[i]) return 0;
+    }
+    return 1;
+}
+
+static uint8_t raw_fat_logo_slot(const raw_fat_volume_t *fat, logo_dir_slot_t *slot) {
+    uint32_t cluster = fat->root_cluster, count = raw_fat_cluster_count(fat);
+    uint8_t end = 0;
+    int16_t logo_lfn_checksum = -1;
+    *slot = (logo_dir_slot_t){0};
+    for (uint32_t block = 0; ; ++block) {
+        uint32_t lba = fat->root_lba, sectors = fat->root_dir_sectors;
+        if (fat->type == FAT_TYPE_32) {
+            if (raw_fat_cluster_is_eoc(fat, cluster)) break;
+            if (block >= count || cluster < 2 || cluster - 2u >= count) return 0;
+            lba = raw_fat_cluster_lba(fat, cluster);
+            sectors = fat->sectors_per_cluster;
+        }
+        for (uint32_t s = 0; s < sectors; ++s) {
+            if (!raw_fat_read_sector(fat, lba + s, msc_root_shadow)) return 0;
+            for (unsigned off = 0; off < fat->bytes_per_sector; off += 32) {
+                const uint8_t *e = msc_root_shadow + off;
+                uint32_t addr = (lba + s) * fat->bytes_per_sector + off;
+                if (end) { slot->next_end = addr; return 1; }
+                if (!e[0] || e[0] == 0xe5u) {
+                    if (!e[0] && slot->addr) return 1;
+                    if (!slot->addr) { slot->addr = addr; slot->original = e[0]; }
+                    end = !e[0];
+                    logo_lfn_checksum = -1;
+                } else if (e[11] == 0x0fu) {
+                    logo_lfn_checksum = logo_lfn(e) ? e[13] : -1;
+                } else {
+                    unsigned n = 0;
+                    while (n < 11u && ascii_upper(e[n]) == (uint8_t)stock_logo_sfn[n]) ++n;
+                    uint8_t sum = 0;
+                    if (logo_lfn_checksum >= 0) {
+                        for (unsigned j = 0; j < 11u; ++j)
+                            sum = (uint8_t)(((sum & 1u) << 7) + (sum >> 1) + e[j]);
+                    }
+                    if (n == 11u || logo_lfn_checksum == sum) {
+                        if (e[11] & 0x18u) return 0;
+                        slot->addr = addr;
+                        slot->existing = 1;
+                        return 1;
+                    }
+                    logo_lfn_checksum = -1;
+                }
+            }
+        }
+        if (fat->type != FAT_TYPE_32) break;
+        if (!raw_fat_next_cluster(fat, cluster, &cluster)) return 0;
+    }
+    return slot->addr != 0;
+}
+
+static uint8_t raw_fat_verify_logo(const raw_fat_volume_t *fat, uint32_t cluster,
+                                   const uint8_t *src, uint32_t size) {
+    uint32_t count = raw_fat_cluster_count(fat);
+    while (size) {
+        if (cluster < 2u || cluster - 2u >= count) return 0;
+        uint32_t lba = raw_fat_cluster_lba(fat, cluster);
+        for (unsigned i = 0; i < fat->sectors_per_cluster && size; ++i) {
+            uint16_t n = size < fat->bytes_per_sector ? (uint16_t)size : fat->bytes_per_sector;
+            if (!raw_fat_read_sector(fat, lba + i, msc_root_shadow) ||
+                !buf_equal(src, msc_root_shadow, n)) return 0;
+            src += n;
+            size -= n;
+        }
+        if (!raw_fat_next_cluster(fat, cluster, &cluster)) return 0;
+    }
+    return raw_fat_cluster_is_eoc(fat, cluster);
+}
+
+static uint8_t raw_fat_backup_stock_logo(const void *storage) {
+    const raw_fat_volume_t *fat = storage;
+    logo_dir_slot_t slot;
+    if (!raw_fat_geometry_valid(fat) || !raw_write_flush() || !raw_fat_logo_slot(fat, &slot))
+        return 0;
+    if (!slot.existing) {
+        const uint8_t *src = fw_update_stock_logo();
+        uint32_t size = stock_logo_bmp_size(src);
+        if (!size) return 0;
+        const uint8_t end = 0;
+        uint32_t bytes = (uint32_t)fat->bytes_per_sector * fat->sectors_per_cluster;
+        uint16_t n = (uint16_t)((size + bytes - 1u) / bytes);
+        if (!raw_fat_find_free_clusters(fat, n) ||
+            raw_fat_export_data(fat, 0, src, size, 0) != BOOT_EXPORT_OK ||
+            (slot.next_end && !raw_storage_write_bytes(slot.next_end, &end, 1))) return 0;
+        // Verify the on-disk chain and contents before publishing the name.
+        // A retry trusts the existing filename, so an incomplete copy must
+        // never appear under that name.
+        if (!raw_fat_link_clusters(fat, n) ||
+            !raw_fat_verify_logo(fat, raw_screenshot_clusters[0], src, size) ||
+            !raw_fat_export_entry(slot.addr, stock_logo_sfn, raw_screenshot_clusters[0], size)) {
+            if (raw_storage_write_bytes(slot.addr, &slot.original, 1))
+                (void)raw_fat_write_cluster_range(fat, 0, n, 1);
+            return 0;
+        }
+        msc_unit_attention = 1;
+    }
+    logo_update_write_protect = 1;
+    return 1;
 }
 
 static void raw_fat_export_rollback(const raw_fat_volume_t *fat, uint16_t count,
@@ -1728,8 +1866,11 @@ static void raw_fat_scan_and_stage_update(void) {
     msc_update_candidate = 1;
     raw_update_streaming = 1;
     if (!raw_fat_stage_update_file(&fat, &staged_file)) {
+        fw_update_status_t status;
         fw_update_staging_failed();
-        raw_fat_delete_update_file(&staged_file);
+        fw_update_status(&status);
+        if (status.error != FW_UPDATE_ERR_LOGO_BACKUP) raw_fat_delete_update_file(&staged_file);
+        logo_update_write_protect = 0;
         msc_update_candidate = 0;
     }
     raw_update_streaming = 0;
@@ -1987,6 +2128,9 @@ static void msc_handle_cbw(const uint8_t *cbw, uint16_t len) {
             blocks > (uint16_t)(msc_disk_sectors - lba)) {
             ok = 0;
             msc_set_sense(0x05, 0x21);
+        } else if (logo_update_write_protect) {
+            ok = 0;
+            msc_set_sense(0x07, 0x27); // DATA PROTECT until install or failure.
         }
         if (data_len) {
             msc_discard_remaining = data_len;
@@ -2029,6 +2173,7 @@ static void msc_finish_write(void) {
         msc_set_sense(0x03, 0x0C);
     } else if (msc_discard_status == MSC_CSW_OK && msc_write_changed) {
         raw_update_scan_pending = 1;
+        msc_update_quiet_since_ms = board_millis();
     }
     msc_prepare_csw(msc_discard_status, 0);
     msc_send_next_in();
@@ -2058,7 +2203,6 @@ static void msc_storage_poll(void) {
         }
         raw_flush_pending = 0;
         raw_write_dirty = 0;
-        msc_update_idle_ms = 0;
         if (raw_flush_epoch != msc_io_epoch) {
             raw_write_loaded = 0;
         } else {
@@ -2087,7 +2231,6 @@ static void msc_storage_poll(void) {
                 msc_write_pos += len;
                 msc_out_pos = (uint16_t)(msc_out_pos + len);
                 msc_discard_remaining -= len;
-                msc_update_idle_ms = 0;
                 if ((uint16_t)(offset + len) == MSC_SECTOR_SIZE || !msc_discard_remaining) {
                     msc_start_sector_flush();
                 }
@@ -2810,6 +2953,11 @@ void usb_msc_poll(void) {
     fw_update_status_t status;
 
     msc_storage_poll();
+    if (logo_update_write_protect) {
+        fw_update_status(&status);
+        if (status.state == FW_UPDATE_STATE_ERROR || status.state == FW_UPDATE_STATE_IDLE)
+            logo_update_write_protect = 0;
+    }
     if (!usb_ready) {
         return;
     }
@@ -2818,16 +2966,15 @@ void usb_msc_poll(void) {
     if (msc_out_pending || raw_flush_pending) return;
 
     if (raw_update_scan_pending && !raw_update_streaming && !msc_update_candidate) {
-        if (msc_update_idle_ms < MSC_UPDATE_IDLE_APPLY_MS) {
-            ++msc_update_idle_ms;
+        if (board_millis() - msc_update_quiet_since_ms < MSC_UPDATE_IDLE_APPLY_MS) {
             return;
         }
         if (!usb_msc_storage_begin()) {
             return;
         }
         raw_update_scan_pending = 0;
-        msc_update_idle_ms = 0;
         raw_fat_scan_and_stage_update();
+        msc_update_quiet_since_ms = board_millis();
         usb_msc_storage_end();
     }
 
@@ -2844,8 +2991,7 @@ void usb_msc_poll(void) {
         msc_update_candidate = 0;
         return;
     }
-    if (msc_update_idle_ms < MSC_UPDATE_IDLE_APPLY_MS) {
-        ++msc_update_idle_ms;
+    if (board_millis() - msc_update_quiet_since_ms < MSC_UPDATE_IDLE_APPLY_MS) {
         return;
     }
     if (status.state == FW_UPDATE_STATE_READY &&
