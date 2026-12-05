@@ -59,6 +59,20 @@ uint8_t board_dmm_beep_active(void);
 uint8_t board_dmm_beep_edge_seen(void);
 void board_dmm_beep_irq_arm(uint8_t enabled);
 void board_dmm_beep_irq_force_full(uint8_t enabled);
+#if HW_TARGET_HW40
+// HW4.0 continuity beep from the meter IC's buzzer line on PC9.
+// Tone held by the edge path: on at an edge, off DMM_BEEP_TIMEOUT_US after the last one.
+uint8_t board_dmm_beep_tone_active(void);
+// PC9 has delivered a real burst since boot, so it is wired on this board.
+uint8_t board_dmm_beep_line_confirmed(void);
+// Diagnostics: falling edges since boot, bursts while armed, and when the
+// latest burst started on the TMR2 microsecond clock (board_wall_us).
+uint32_t board_dmm_beep_edge_count(void);
+uint32_t board_dmm_beep_burst_count(void);
+uint32_t board_dmm_beep_burst_start_us(void);
+uint32_t board_wall_us(void);
+void TMR6_IRQHandler(void);
+#endif
 void battery_init(void);
 void battery_update(void);
 void battery_update_charging_status(void);

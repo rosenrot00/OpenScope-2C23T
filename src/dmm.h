@@ -45,4 +45,6 @@ const char *dmm_mode_name(void);
 uint8_t dmm_reading_is_real(void);
 uint8_t dmm_live_wire_active(void);
 uint8_t dmm_diode_continuity_active(void);
+// A complete frame is waiting for dmm_poll().
+uint8_t dmm_frame_pending(void);
 void dmm_uart_irq_handler(void);

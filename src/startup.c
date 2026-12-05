@@ -19,6 +19,9 @@ void USB_LP_CAN1_RX0_IRQHandler(void);
 void TMR1_UP_IRQHandler(void);
 void TMR2_IRQHandler(void);
 void USART3_IRQHandler(void);
+#if HW_TARGET_HW40
+void TMR6_IRQHandler(void);
+#endif
 void power_key_irq_handler(void);
 void fpga_capture_ready_irq_handler(void);
 int main(void);
@@ -49,7 +52,13 @@ void (*const vector_table[128])(void) = {
     [44] = TMR2_IRQHandler,
     [45 ... 54] = Default_Handler,
     [55] = USART3_IRQHandler,
+#if HW_TARGET_HW40
+    [56 ... 69] = Default_Handler,
+    [70] = TMR6_IRQHandler, // IRQ 54: continuity beep timeout
+    [71 ... 127] = Default_Handler,
+#else
     [56 ... 127] = Default_Handler,
+#endif
 };
 
 #define REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))

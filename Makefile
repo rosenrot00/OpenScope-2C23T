@@ -116,6 +116,7 @@ HOST_TEST_BINS := $(BUILD_ROOT)/tests/bootloader-old $(BUILD_ROOT)/tests/bootloa
                   $(BUILD_ROOT)/tests/keys-old $(BUILD_ROOT)/tests/keys-hw4 \
                   $(BUILD_ROOT)/tests/fw_update-old $(BUILD_ROOT)/tests/fw_update-hw4 \
                   $(BUILD_ROOT)/tests/w25q-old $(BUILD_ROOT)/tests/w25q-hw4 \
+                  $(BUILD_ROOT)/tests/dmm_beep-hw4 $(BUILD_ROOT)/tests/dmm_beep_main-hw4 \
                   $(BUILD_ROOT)/tests/arb_csv \
                   $(BUILD_ROOT)/tests/dmm_stats \
                   $(BUILD_ROOT)/tests/battery_calc $(BUILD_ROOT)/tests/hold_confirm \
@@ -175,6 +176,8 @@ test: $(HOST_TEST_BINS) $(BUILD_ROOT)/tests/ring-trigger $(BUILD_ROOT)/tests/fpg
 	$(BUILD_ROOT)/tests/runtime-timing-hw4
 	$(BUILD_ROOT)/tests/keys-old
 	$(BUILD_ROOT)/tests/keys-hw4
+	$(BUILD_ROOT)/tests/dmm_beep-hw4
+	$(BUILD_ROOT)/tests/dmm_beep_main-hw4
 	$(BUILD_ROOT)/tests/w25q-old
 	$(BUILD_ROOT)/tests/w25q-hw4
 	$(BUILD_ROOT)/tests/arb_csv
@@ -254,6 +257,14 @@ $(BUILD_ROOT)/tests/ui_render-old $(BUILD_ROOT)/tests/ui_render-hw4: tests/ui_re
 $(BUILD_ROOT)/tests/keys-old $(BUILD_ROOT)/tests/keys-hw4: tests/keys.c src/board.c src/board.h src/key_timing.h
 	@mkdir -p $(@D)
 	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=$(if $(filter %-hw4,$@),1,0) $< $(HOST_TEST_LINK) -o $@
+
+$(BUILD_ROOT)/tests/dmm_beep-hw4: tests/dmm_beep.c tests/sparse_regs.h src/board.c src/board.h src/key_timing.h
+	@mkdir -p $(@D)
+	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=1 $< $(HOST_TEST_LINK) -o $@
+
+$(BUILD_ROOT)/tests/dmm_beep_main-hw4: tests/dmm_beep_main.c tests/sparse_regs.h src/main.c src/board.c src/board.h src/key_timing.h
+	@mkdir -p $(@D)
+	$(CLANG) $(HOST_TEST_FLAGS) -DHW_TARGET_HW40=1 $< $(HOST_TEST_LINK) -o $@
 
 $(BUILD_ROOT)/tests/runtime-timing $(BUILD_ROOT)/tests/runtime-timing-hw4: tests/runtime_timing.c src/scope.c src/key_timing.h src/elapsed_clock.h
 	@mkdir -p $(@D)

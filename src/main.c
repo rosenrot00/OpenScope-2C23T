@@ -47,6 +47,9 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
     uint8_t buzzer_on = 0;
     uint8_t force_full = 0;
     uint8_t fixed_volume = 0;
+#if HW_TARGET_HW40
+    uint8_t line_tone = 0;
+#endif
     uint8_t diode_mode = ui_diode_beep_enabled();
     uint8_t live_mode = ui_live_beep_enabled();
 
@@ -80,8 +83,13 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
         }
         if (diode_beep_ready) {
 #if HW_TARGET_HW40
-            board_dmm_beep_irq_arm(0);
-            dmm_beep_seen = dmm_diode_continuity_active();
+            // PC9 edges start and end the tone from their interrupts. Until
+            // the line has shown a real burst, the decoded reading stays a
+            // second source, so a board without the line beeps as before.
+            board_dmm_beep_irq_arm(1);
+            (void)board_dmm_beep_edge_seen();
+            line_tone = board_dmm_beep_tone_active();
+            dmm_beep_seen = board_dmm_beep_line_confirmed() ? 0u : dmm_diode_continuity_active();
 #else
             board_dmm_beep_irq_arm(1);
             dmm_beep_seen = (uint8_t)(board_dmm_beep_active() || board_dmm_beep_edge_seen());
@@ -101,6 +109,9 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
         live_beep_hold_ms = 0;
         live_beep_phase_ms = 0;
         buzzer_on = diode_beep_hold_ms ? 1u : 0u;
+#if HW_TARGET_HW40
+        buzzer_on |= line_tone;
+#endif
         force_full = 1;
     } else if (live_mode) {
         board_dmm_beep_irq_force_full(0);
@@ -148,7 +159,16 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
         if (buzzer_on) {
             ui_beep_ms = 0;
         }
+#if HW_TARGET_HW40
+        // A tone held only by the edge path belongs to its interrupts: the
+        // timeout may end it between this function's read and a write here,
+        // and a write would then restart it for a whole loop pass.
+        if (!line_tone || diode_beep_hold_ms) {
+            board_buzzer_set_full(buzzer_on);
+        }
+#else
         board_buzzer_set_full(buzzer_on);
+#endif
     } else if (fixed_volume) {
         if (buzzer_on) {
             ui_beep_ms = 0;
@@ -239,6 +259,11 @@ int main(void) {
             dmm_beep_service(now - last_beep);
             last_beep = now;
             if (input_event_pending() || now - idle_ms >= 20u) break;
+#if HW_TARGET_HW40
+            // A frame can carry the continuity fallback: decode it now
+            // instead of after the rest of the idle window.
+            if (dmm_frame_pending() && ui_diode_beep_enabled()) break;
+#endif
             board_idle_wait();
         } while (1);
         uint32_t idle_ticks = load_counter_elapsed(idle_start, load_counter_read());
