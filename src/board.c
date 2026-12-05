@@ -555,12 +555,18 @@ void EXTI9_5_IRQHandler(void) {
             ++g_dmm_beep_edge_count;
             g_dmm_beep_edge_seen = 1;
             if (g_dmm_beep_irq_armed) {
-                if (!(TMR_CTRL1(TMR6_BASE) & 1u)) {
+                uint32_t ctrl = TMR_CTRL1(TMR6_BASE);
+                TMR_CTRL1(TMR6_BASE) = ctrl & ~1u;
+                // A new burst starts at hardware expiry even if the timeout
+                // IRQ was pending behind this edge.
+                if (!(ctrl & 1u) || (TMR_STS(TMR6_BASE) & 1u)) {
+                    g_dmm_beep_burst_edges = 0;
                     ++g_dmm_beep_burst_count;
                     g_dmm_beep_burst_start_us = TMR_CNT(TMR2_BASE);
                 }
+                TMR_STS(TMR6_BASE) = 0;
                 TMR_CNT(TMR6_BASE) = 0;
-                TMR_CTRL1(TMR6_BASE) |= 1u;
+                TMR_CTRL1(TMR6_BASE) = ctrl | 1u;
                 if (!g_dmm_beep_line_ok && ++g_dmm_beep_burst_edges >= DMM_BEEP_LINE_CONFIRM_EDGES) {
                     g_dmm_beep_line_ok = 1;
                 }

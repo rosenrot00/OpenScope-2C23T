@@ -13,13 +13,23 @@
 
 // --- stubs for everything else main.c references
 static uint8_t s_diode, s_live, s_real, s_cont, s_pending, s_wire_detected;
+static uint8_t inject_pc9_edge;
+static void edge(void);
 uint8_t ui_diode_beep_enabled(void) { return s_diode; }
 uint8_t ui_live_beep_enabled(void) { return s_live; }
 uint8_t dmm_reading_is_real(void) { return s_real; }
 uint8_t dmm_diode_continuity_active(void) { return s_cont; }
 uint8_t dmm_live_wire_active(void) { return 0; }
 uint8_t dmm_frame_pending(void) { return s_pending; }
-void ui_set_live_wire_detected(uint8_t v) { s_wire_detected = v; }
+void ui_set_live_wire_detected(uint8_t v) {
+    s_wire_detected = v;
+    if (inject_pc9_edge) {
+        inject_pc9_edge = 0;
+        edge();
+        assert(board_dmm_beep_tone_active());
+        assert(TMR_CCEN(TMR5_BASE) & (1u << 4));
+    }
+}
 void siggen_shutdown(void) {}
 void dmm_init(void) {}
 void lcd_init(void) {}
@@ -107,6 +117,12 @@ int main(void) {
     svc(10);
     svc(10);
     assert(!ccen());                                // frame alone no longer sounds
+    inject_pc9_edge = 1;
+    svc(1);
+    assert(!inject_pc9_edge && board_dmm_beep_tone_active());
+    assert(ccen() && TMR_C2DT(TMR5_BASE) == 500u);
+    overflow();
+    svc(1);
     edge();
     assert(ccen() && board_dmm_beep_tone_active());  // edges still do
     overflow();

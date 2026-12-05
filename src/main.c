@@ -3,6 +3,7 @@
 #include "dmm.h"
 #include "display.h"
 #include "fw_update.h"
+#include "irq_guard.h"
 #include "settings.h"
 #include "siggen.h"
 #include "ui.h"
@@ -47,9 +48,6 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
     uint8_t buzzer_on = 0;
     uint8_t force_full = 0;
     uint8_t fixed_volume = 0;
-#if HW_TARGET_HW40
-    uint8_t line_tone = 0;
-#endif
     uint8_t diode_mode = ui_diode_beep_enabled();
     uint8_t live_mode = ui_live_beep_enabled();
 
@@ -87,8 +85,6 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
             // the line has shown a real burst, the decoded reading stays a
             // second source, so a board without the line beeps as before.
             board_dmm_beep_irq_arm(1);
-            (void)board_dmm_beep_edge_seen();
-            line_tone = board_dmm_beep_tone_active();
             dmm_beep_seen = board_dmm_beep_line_confirmed() ? 0u : dmm_diode_continuity_active();
 #else
             board_dmm_beep_irq_arm(1);
@@ -109,9 +105,6 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
         live_beep_hold_ms = 0;
         live_beep_phase_ms = 0;
         buzzer_on = diode_beep_hold_ms ? 1u : 0u;
-#if HW_TARGET_HW40
-        buzzer_on |= line_tone;
-#endif
         force_full = 1;
     } else if (live_mode) {
         board_dmm_beep_irq_force_full(0);
@@ -147,6 +140,24 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
 
     ui_set_live_wire_detected((uint8_t)(live_mode && live_beep_hold_ms));
 
+#if HW_TARGET_HW40
+    uint32_t mask = 0;
+    if (diode_mode) {
+        // The PC9 edge and timeout own the tone while it is active.
+        // Check that ownership and update PWM in one critical section.
+        mask = irq_save();
+        if (board_dmm_beep_line_confirmed()) {
+            diode_beep_hold_ms = 0;
+            buzzer_on = 0;
+        }
+        if (board_dmm_beep_tone_active()) {
+            ui_beep_ms = 0;
+            irq_restore(mask);
+            return;
+        }
+    }
+#endif
+
     if (ui_beep_ms && !buzzer_on) {
         if (elapsed_ms >= ui_beep_ms) {
             ui_beep_ms = 0;
@@ -159,16 +170,7 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
         if (buzzer_on) {
             ui_beep_ms = 0;
         }
-#if HW_TARGET_HW40
-        // A tone held only by the edge path belongs to its interrupts: the
-        // timeout may end it between this function's read and a write here,
-        // and a write would then restart it for a whole loop pass.
-        if (!line_tone || diode_beep_hold_ms) {
-            board_buzzer_set_full(buzzer_on);
-        }
-#else
         board_buzzer_set_full(buzzer_on);
-#endif
     } else if (fixed_volume) {
         if (buzzer_on) {
             ui_beep_ms = 0;
@@ -185,6 +187,9 @@ static void dmm_beep_service(uint32_t elapsed_ms) {
     } else {
         board_buzzer_set(buzzer_on);
     }
+#if HW_TARGET_HW40
+    if (diode_mode) irq_restore(mask);
+#endif
 }
 
 // A new reading and a reading that just went stale both change what the

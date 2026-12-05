@@ -119,6 +119,13 @@ int main(void) {
     // --- confirmation: 7 + timeout + 7 is not enough
     board_dmm_beep_irq_arm(1);
     edges(7); assert(!board_dmm_beep_line_confirmed());
+    // The timer expires while interrupts are delayed. EXTI9_5 is serviced before TMR6.
+    TMR_CTRL1(TMR6) &= ~1u;
+    TMR_STS(TMR6) = 1;
+    edge();
+    TMR6_IRQHandler();
+    assert(!board_dmm_beep_line_confirmed() && g_dmm_beep_burst_edges == 1);
+    assert(board_dmm_beep_tone_active() && TMR_C2DT(TMR5) == 500u);
     tmr6_overflow();
     edges(7); assert(!board_dmm_beep_line_confirmed());
     // disarm also resets the unconfirmed burst counter
