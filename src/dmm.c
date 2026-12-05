@@ -831,6 +831,10 @@ dmm_frame_result_t dmm_poll(void) {
     return parse_frame(frame);
 }
 
+uint8_t dmm_frame_pending(void) {
+    return rx_ready;
+}
+
 // Drop a real reading the meter has stopped confirming and ask it again.
 // Fallback readings (no UART at all) are not confirmed by frames and never age.
 static uint8_t dmm_age_reading(uint32_t elapsed_ms) {

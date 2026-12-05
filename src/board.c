@@ -57,6 +57,29 @@ static volatile uint8_t g_dmm_beep_irq_full;
 static volatile uint8_t g_dmm_beep_edge_seen;
 static volatile uint8_t g_power_off_requested;
 
+#if HW_TARGET_HW40
+// HW4.0 moved the meter IC's buzzer drive from PC7 to PC9. Stock 2.1.0 maps
+// EXTI9 to port C on the falling edge (0x0800C490) and restarts a TMR6
+// timeout on every edge (0x08009468); the overflow silences the tone
+// (0x0800BEF8). The line is a pulse train for as long as the IC wants a tone.
+enum {
+    DMM_HW4_BEEP_PIN = 1u << 9,
+    // Stock's timeout is 24 x 7401 timer ticks: 2.47 ms at a 72 MHz timer
+    // clock, shorter at a faster one. A tone that outlives its last edge by
+    // this much is still a tone; a gap this long ends it.
+    DMM_BEEP_TIMEOUT_US = 3000,
+    // Edges inside one burst before PC9 counts as wired. A real beep brings
+    // hundreds; one noise edge must not retire the frame fallback.
+    DMM_BEEP_LINE_CONFIRM_EDGES = 8,
+};
+static volatile uint8_t g_dmm_beep_tone;        // the PC9 path holds a tone
+static volatile uint8_t g_dmm_beep_line_ok;     // PC9 has produced a real burst
+static volatile uint8_t g_dmm_beep_burst_edges; // edges in the current burst
+static volatile uint32_t g_dmm_beep_edge_count; // every PC9 falling edge since boot
+static volatile uint32_t g_dmm_beep_burst_count;
+static volatile uint32_t g_dmm_beep_burst_start_us;
+#endif
+
 #if !HW_TARGET_HW40
 static uint32_t delay_iterations = 12000u;
 
@@ -293,6 +316,27 @@ void board_backlight_set_level(uint8_t percent) {
     TMR_C1DT(TMR5_BASE) = percent_to_timer_compare(g_backlight_percent, 999u);
 }
 
+#if HW_TARGET_HW40
+// TMR6 as a retriggerable one-shot: 1 us ticks, one cycle, interrupt on the
+// overflow only. Each PC9 edge zeroes the counter and starts it again; if
+// no edge comes for DMM_BEEP_TIMEOUT_US the overflow ends the tone.
+static void dmm_beep_timeout_init(void) {
+    uint32_t pclk = clock_apb1_hz(RCC_CFGR, RCC_CFGR2, RCC_MISC3);
+    uint32_t timer_hz = pclk * (((RCC_CFGR >> 8) & 7u) >= 4u ? 2u : 1u);
+
+    RCC_APB1ENR |= 1u << 4; // TMR6
+    TMR_CTRL1(TMR6_BASE) = 0;
+    TMR_IDEN(TMR6_BASE) = 0;
+    TMR_PSC(TMR6_BASE) = timer_hz / 1000000u - 1u;
+    TMR_PR(TMR6_BASE) = DMM_BEEP_TIMEOUT_US - 1u;
+    TMR_EG(TMR6_BASE) = 1u; // load the prescaler
+    TMR_STS(TMR6_BASE) = 0;
+    TMR_CTRL1(TMR6_BASE) = (1u << 3) | (1u << 2); // one cycle, overflow-only request, stopped
+    TMR_IDEN(TMR6_BASE) = 1u;
+    REG32(NVIC_ISER1) = 1u << (54u - 32u); // TMR6 IRQ
+}
+#endif
+
 void board_buzzer_init(void) {
     RCC_APB1ENR |= 1u << 3; // TMR5
 
@@ -311,6 +355,15 @@ void board_buzzer_init(void) {
 #else
     EXTI_IMR &= ~(1u << 7);
     EXTI_PR = 1u << 7;
+    dmm_beep_timeout_init();
+    gpio_config_mask(GPIOC_BASE, DMM_HW4_BEEP_PIN, 0x8u); // DMM beep request, pull-up input
+    gpio_set(GPIOC_BASE, DMM_HW4_BEEP_PIN);
+    AFIO_EXTICR3 = (AFIO_EXTICR3 & ~(0xFu << 4)) | (0x2u << 4); // EXTI9 = port C
+    EXTI_PR = 1u << 9;
+    EXTI_FTSR |= 1u << 9;
+    EXTI_RTSR &= ~(1u << 9);
+    EXTI_IMR |= 1u << 9;
+    REG32(NVIC_ISER0) = 1u << 23; // EXTI9_5 IRQ
 #endif
 
     TMR_CTRL1(TMR5_BASE) = 0;
@@ -387,6 +440,55 @@ static void board_buzzer_start_from_irq(void) {
     TMR_CCEN(TMR5_BASE) |= 1u << 4;
     tmr5_update_counter();
 }
+#else
+// The edge path owns the tone between a PC9 edge and the TMR6 timeout. The
+// timeout only zeroes the compare value: the tone is silent from the next
+// PWM period, and the main loop's board_buzzer_set_*(0) finishes switching
+// the channel off without an interrupt touching the GPIO configuration.
+static void board_dmm_tone_start_from_irq(void) {
+    uint8_t percent = g_dmm_beep_irq_full ? 100u : g_buzzer_volume;
+    if (!percent) {
+        return;
+    }
+    TMR_C2DT(TMR5_BASE) = percent_to_timer_compare(percent, 500u);
+    if (!g_buzzer_on) {
+        g_buzzer_on = 1;
+        TMR_CCEN(TMR5_BASE) |= 1u << 4;
+        tmr5_update_counter();
+    }
+    g_dmm_beep_tone = 1;
+}
+
+static void board_dmm_tone_stop_from_irq(void) {
+    if (g_dmm_beep_tone) {
+        g_dmm_beep_tone = 0;
+        TMR_C2DT(TMR5_BASE) = 0;
+    }
+}
+
+uint8_t board_dmm_beep_tone_active(void) {
+    return g_dmm_beep_tone;
+}
+
+uint8_t board_dmm_beep_line_confirmed(void) {
+    return g_dmm_beep_line_ok;
+}
+
+uint32_t board_dmm_beep_edge_count(void) {
+    return g_dmm_beep_edge_count;
+}
+
+uint32_t board_dmm_beep_burst_count(void) {
+    return g_dmm_beep_burst_count;
+}
+
+uint32_t board_dmm_beep_burst_start_us(void) {
+    return g_dmm_beep_burst_start_us;
+}
+
+uint32_t board_wall_us(void) {
+    return TMR_CNT(TMR2_BASE);
+}
 #endif
 
 uint8_t board_dmm_beep_active(void) {
@@ -407,11 +509,25 @@ uint8_t board_dmm_beep_edge_seen(void) {
 }
 
 void board_dmm_beep_irq_arm(uint8_t enabled) {
+#if HW_TARGET_HW40
+    uint32_t mask = irq_save();
+#endif
     g_dmm_beep_irq_armed = enabled ? 1u : 0u;
     if (!enabled) {
         g_dmm_beep_irq_full = 0;
         g_dmm_beep_edge_seen = 0;
+#if HW_TARGET_HW40
+        TMR_CTRL1(TMR6_BASE) &= ~1u;
+        TMR_STS(TMR6_BASE) = 0;
+        board_dmm_tone_stop_from_irq();
+        if (!g_dmm_beep_line_ok) {
+            g_dmm_beep_burst_edges = 0;
+        }
+#endif
     }
+#if HW_TARGET_HW40
+    irq_restore(mask);
+#endif
 }
 
 void board_dmm_beep_irq_force_full(uint8_t enabled) {
@@ -433,8 +549,42 @@ void EXTI9_5_IRQHandler(void) {
     if (EXTI_PR & (1u << 7)) {
         EXTI_PR = 1u << 7;
     }
+    if (EXTI_PR & (1u << 9)) {
+        EXTI_PR = 1u << 9;
+        if (!gpio_read(GPIOC_BASE, DMM_HW4_BEEP_PIN)) {
+            ++g_dmm_beep_edge_count;
+            g_dmm_beep_edge_seen = 1;
+            if (g_dmm_beep_irq_armed) {
+                if (!(TMR_CTRL1(TMR6_BASE) & 1u)) {
+                    ++g_dmm_beep_burst_count;
+                    g_dmm_beep_burst_start_us = TMR_CNT(TMR2_BASE);
+                }
+                TMR_CNT(TMR6_BASE) = 0;
+                TMR_CTRL1(TMR6_BASE) |= 1u;
+                if (!g_dmm_beep_line_ok && ++g_dmm_beep_burst_edges >= DMM_BEEP_LINE_CONFIRM_EDGES) {
+                    g_dmm_beep_line_ok = 1;
+                }
+                board_dmm_tone_start_from_irq();
+            }
+        }
+    }
 #endif
 }
+
+#if HW_TARGET_HW40
+// No PC9 edge for DMM_BEEP_TIMEOUT_US: the meter IC has stopped asking for
+// a tone. One-cycle mode has already stopped the counter.
+void TMR6_IRQHandler(void) {
+    TMR_STS(TMR6_BASE) = 0;
+    if (TMR_CTRL1(TMR6_BASE) & 1u) {
+        return; // an edge restarted the timeout after this overflow was latched
+    }
+    if (!g_dmm_beep_line_ok) {
+        g_dmm_beep_burst_edges = 0;
+    }
+    board_dmm_tone_stop_from_irq();
+}
+#endif
 
 static uint16_t battery_adc_read_raw(void) {
     ADC_SR(ADC1_BASE) = 0;
