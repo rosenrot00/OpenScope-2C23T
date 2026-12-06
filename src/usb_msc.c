@@ -1266,7 +1266,10 @@ static screenshot_save_t raw_fat_save_latest_screenshot(void) {
         !raw_fat_write_screenshot_entry(&fat, dir_byte_addr, file_index)) {
         return SCREENSHOT_SAVE_ERROR;
     }
-    msc_unit_attention = 1;
+    // Briefly report "medium not present" (0x02/0x3A) then "medium changed"
+    // (0x06/0x28) so Windows fastfat.sys flushes its cached root directory
+    // and shows the new screenshot without unplugging USB or dropping CDC.
+    msc_unit_attention = 3;
     return SCREENSHOT_SAVE_OK;
 }
 
@@ -1752,7 +1755,7 @@ boot_export_result_t usb_msc_export_bootloader(const char *version,
         result = BOOT_EXPORT_STORAGE_ERROR;
         goto done;
     }
-    msc_unit_attention = 1;
+    msc_unit_attention = 3;
     if (progress) {
         progress(100);
     }
@@ -2064,8 +2067,13 @@ static uint8_t msc_report_unit_attention(uint8_t op, uint32_t data_len) {
         return 0;
     }
 
-    msc_unit_attention = 0;
-    msc_set_sense(0x06, 0x28);
+    if (msc_unit_attention > 1u) {
+        --msc_unit_attention;
+        msc_set_sense(0x02, 0x3A); // NOT READY - MEDIUM NOT PRESENT
+    } else {
+        msc_unit_attention = 0;
+        msc_set_sense(0x06, 0x28); // UNIT ATTENTION - MEDIUM MAY HAVE CHANGED
+    }
     msc_start_small_in(0, MSC_CSW_FAIL, data_len);
     return 1;
 }
