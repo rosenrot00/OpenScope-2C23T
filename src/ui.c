@@ -3810,7 +3810,7 @@ static int16_t dmm_draw_tag_left(int16_t x, uint16_t y, const char *icon, const 
 // In AUTO the title names what the meter detected, once it reports a reading.
 static const char *dmm_card_title(void) {
     if (ui.dmm_mode != DMM_MODE_AUTO || !dmm_has_reading()) return dmm_mode_names[ui.dmm_mode];
-    return dmm_auto_title(dmm_unit_text(), dmm_value_text());
+    return dmm_auto_title(dmm_unit_text(), dmm_value_text(), dmm_reading_is_ac());
 }
 
 static void dmm_draw_card_header(uint16_t card_color, uint16_t title_color, uint8_t warning) {

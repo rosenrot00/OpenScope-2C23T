@@ -61,13 +61,12 @@ void normalize_plain_numeric_text(char text[10]) {
     }
 }
 
-const char *dmm_auto_title(const char *unit, const char *value) {
+const char *dmm_auto_title(const char *unit, const char *value, uint8_t is_ac) {
     // Every unit format_unit (dmm.c) spells, by the quantity it measures.
     static const struct {
         const char *unit;
         const char *title;
     } titles[] = {
-        {"V", "Auto \xC2\xB7 Voltage"}, {"MV", "Auto \xC2\xB7 Voltage"},
         {"OHM", "Auto \xC2\xB7 Resistance"}, {"KOHM", "Auto \xC2\xB7 Resistance"}, {"MOHM", "Auto \xC2\xB7 Resistance"},
         {"F", "Auto \xC2\xB7 Capacitance"}, {"NF", "Auto \xC2\xB7 Capacitance"},
         {"UF", "Auto \xC2\xB7 Capacitance"}, {"MF", "Auto \xC2\xB7 Capacitance"},
@@ -77,6 +76,9 @@ const char *dmm_auto_title(const char *unit, const char *value) {
 
     if (text_equal(value, "AUTO")) {
         return "Auto Detect";
+    }
+    if (text_equal(unit, "V") || text_equal(unit, "MV")) {
+        return is_ac ? "Auto \xC2\xB7 AC Voltage" : "Auto \xC2\xB7 DC Voltage";
     }
     for (uint8_t i = 0; i < sizeof(titles) / sizeof(titles[0]); ++i) {
         if (text_equal(unit, titles[i].unit)) {
