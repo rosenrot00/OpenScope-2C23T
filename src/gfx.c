@@ -58,8 +58,8 @@ static const lcd_glyph_t *find_glyph(const lcd_font_t *font, uint16_t cp) {
     return cp == '?' ? 0 : find_glyph(font, '?');
 }
 
-// The fonts carry no middle dot (U+00B7), used as a separator ("Sine \xC2\xB7
-// 3.3 V"). It is drawn as the full stop, raised to the middle of the "x".
+// The fonts carry no middle dot (U+00B7). Draw a full stop raised to the
+// middle of the "x" when one occurs in text.
 enum { CP_MIDDLE_DOT = 0x00B7u };
 
 static uint16_t drawn_codepoint(uint16_t cp) {

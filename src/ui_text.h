@@ -23,7 +23,7 @@ void scope_format_frequency_reading(char out[12], float hz);
 // A set frequency with its unit and four significant digits, truncated:
 // "50 Hz", "1.000 kHz", "12.34 kHz", "2.000 MHz".
 void format_frequency_hz(char out[16], uint32_t hz);
-// The generator's settings in one line, "Square \xC2\xB7 3.3 V \xC2\xB7 50 %";
+// The generator's settings in one line, "Square, 3.3 V, 50 %";
 // an empty wave name and a zero duty cycle are left out.
 void format_gen_summary(char out[32], const char *wave, uint8_t amp_tenths_v, uint8_t duty_percent);
 

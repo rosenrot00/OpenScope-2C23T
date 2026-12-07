@@ -158,7 +158,7 @@ void format_frequency_hz(char out[16], uint32_t hz) {
 
 void format_gen_summary(char out[32], const char *wave, uint8_t amp_tenths_v, uint8_t duty_percent) {
     enum { OUT_LEN = 32 };
-    static const char separator[] = " \xC2\xB7 ";
+    static const char separator[] = ", ";
     char number[11];
 
     out[0] = 0;

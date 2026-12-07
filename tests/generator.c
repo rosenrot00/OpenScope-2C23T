@@ -877,9 +877,9 @@ static void test_card_texts(void) {
         assert(!strcmp(text, freqs[i].shown));
     }
     format_gen_summary(text, "Sine", 33, 0);
-    assert(!strcmp(text, "Sine \xC2\xB7 3.3 V"));
+    assert(!strcmp(text, "Sine, 3.3 V"));
     format_gen_summary(text, "Sinker pulse", 5, 100);
-    assert(!strcmp(text, "Sinker pulse \xC2\xB7 0.5 V \xC2\xB7 100 %"));
+    assert(!strcmp(text, "Sinker pulse, 0.5 V, 100 %"));
     format_gen_summary(text, "", 12, 0);
     assert(!strcmp(text, "1.2 V"));
 }
