@@ -207,6 +207,7 @@ typedef struct {
     uint8_t decimals;
     uint8_t zero_count;
     uint8_t zero_idle;
+    uint8_t is_ac;
     dmm_running_t run;
     char unit[6];
 } dmm_stats_t;
@@ -426,6 +427,7 @@ typedef struct {
 static bode_saved_state_t bode_saved;
 static int32_t dmm_rel_ref_fixed;
 static char dmm_hold_value[10];
+static const char *dmm_hold_title;
 static uint8_t dmm_hold_range_decimals;
 static char dmm_hold_unit[6];
 static char dmm_rel_unit[6];
@@ -3347,6 +3349,11 @@ static void dmm_stats_update(void) {
     }
     near_zero = dmm_stats_near_zero(sample);
 
+    uint8_t is_ac = dmm_reading_is_ac();
+    if (dmm_stats.is_ac != is_ac) {
+        dmm_stats_reset();
+        dmm_stats.is_ac = is_ac;
+    }
     if (near_zero) {
         if (dmm_stats.zero_count < DMM_STATS_ZERO_RESET_SAMPLES) {
             ++dmm_stats.zero_count;
@@ -3809,6 +3816,7 @@ static int16_t dmm_draw_tag_left(int16_t x, uint16_t y, const char *icon, const 
 
 // In AUTO the title names what the meter detected, once it reports a reading.
 static const char *dmm_card_title(void) {
+    if (dmm_hold_active && dmm_hold_title) return dmm_hold_title;
     if (ui.dmm_mode != DMM_MODE_AUTO || !dmm_has_reading()) return dmm_mode_names[ui.dmm_mode];
     return dmm_auto_title(dmm_unit_text(), dmm_value_text(), dmm_reading_is_ac());
 }
@@ -8669,6 +8677,7 @@ static void dmm_toggle_hold(void) {
     ui_text_copy(dmm_hold_value, dmm_display_value(), sizeof(dmm_hold_value)); // as shown, REL included
     dmm_hold_range_decimals = dmm_text_decimals(dmm_value_text());
     ui_text_copy(dmm_hold_unit, dmm_display_unit(), sizeof(dmm_hold_unit));
+    dmm_hold_title = dmm_card_title();
     dmm_hold_active = 1;
 }
 

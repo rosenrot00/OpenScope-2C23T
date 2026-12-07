@@ -709,16 +709,16 @@ static void test_hold_freezes_statistics(void) {
 // AUTO says what the meter detected, named from the unit in the frame.
 // Bit 0 of frame[2] distinguishes AC (1) from DC (0) for voltage readings.
 static void test_auto_title(void) {
-    static const char *const dc_voltage = "Auto \xC2\xB7 DC Voltage";
-    static const char *const ac_voltage = "Auto \xC2\xB7 AC Voltage";
+    static const char *const dc_voltage = "DC Voltage";
+    static const char *const ac_voltage = "AC Voltage";
     uint8_t frame[9];
 
     assert(!strcmp(dmm_auto_title("MV", "12.3", 0), dc_voltage));
     assert(!strcmp(dmm_auto_title("V", "230.4", 1), ac_voltage));
-    assert(!strcmp(dmm_auto_title("MOHM", "OPEN", 0), "Auto \xC2\xB7 Resistance"));
-    assert(!strcmp(dmm_auto_title("UF", "4.70", 0), "Auto \xC2\xB7 Capacitance"));
-    assert(!strcmp(dmm_auto_title("MA", "1.23", 0), "Auto \xC2\xB7 Current"));
-    assert(!strcmp(dmm_auto_title("DEG", "23", 0), "Auto \xC2\xB7 Temperature"));
+    assert(!strcmp(dmm_auto_title("MOHM", "OPEN", 0), "Resistance"));
+    assert(!strcmp(dmm_auto_title("UF", "4.70", 0), "Capacitance"));
+    assert(!strcmp(dmm_auto_title("MA", "1.23", 0), "Current"));
+    assert(!strcmp(dmm_auto_title("DEG", "23", 0), "Temperature"));
     assert(!strcmp(dmm_auto_title("V", "AUTO", 1), "Auto Detect"));
     assert(!strcmp(dmm_auto_title("", "12", 0), "Auto Detect"));
 
@@ -727,14 +727,27 @@ static void test_auto_title(void) {
     reading(0, "0507", 4, 0, 0, 2, "5.07", "V");
     assert(!dmm_reading_is_ac());
     assert(!strcmp(dmm_card_title(), dc_voltage));
+    dmm_stats_reset();
+    dmm_stats_update();
+    dmm_stats_update();
+    assert(dmm_stats.run.count == 2);
+    dmm_toggle_hold();
+    assert(dmm_hold_active);
     // Same numeric reading with frame[2] bit 0 set must report AC and mark changed.
     make_frame("0507", 4, 0, 0, 2, frame);
     frame[2] |= 0x01u;
     assert(parse_frame(frame) == DMM_FRAME_CHANGED);
     assert(dmm_reading_is_ac());
+    assert(!strcmp(dmm_card_title(), dc_voltage));
+    dmm_toggle_hold();
     assert(!strcmp(dmm_card_title(), ac_voltage));
+    dmm_stats_update();
+    assert(dmm_stats.run.count == 1);
     reading(0, "1204", 2, 0x40, 0x20, 0, "1.204", "KOHM");
-    assert(!strcmp(dmm_card_title(), "Auto \xC2\xB7 Resistance"));
+    assert(!strcmp(dmm_card_title(), "Resistance"));
+    make_frame("1204", 2, 0x40, 0x20, 0, frame);
+    frame[2] |= 0x01u;
+    assert(parse_frame(frame) == DMM_FRAME_REPEAT && !dmm_reading_is_ac());
     reading(1, "0507", 4, 0, 0, 2, "5.07", "V");
     assert(!strcmp(dmm_card_title(), "DC Voltage"));
 }

@@ -67,18 +67,17 @@ const char *dmm_auto_title(const char *unit, const char *value, uint8_t is_ac) {
         const char *unit;
         const char *title;
     } titles[] = {
-        {"OHM", "Auto \xC2\xB7 Resistance"}, {"KOHM", "Auto \xC2\xB7 Resistance"}, {"MOHM", "Auto \xC2\xB7 Resistance"},
-        {"F", "Auto \xC2\xB7 Capacitance"}, {"NF", "Auto \xC2\xB7 Capacitance"},
-        {"UF", "Auto \xC2\xB7 Capacitance"}, {"MF", "Auto \xC2\xB7 Capacitance"},
-        {"A", "Auto \xC2\xB7 Current"}, {"MA", "Auto \xC2\xB7 Current"}, {"UA", "Auto \xC2\xB7 Current"},
-        {"DEG", "Auto \xC2\xB7 Temperature"},
+        {"OHM", "Resistance"}, {"KOHM", "Resistance"}, {"MOHM", "Resistance"},
+        {"F", "Capacitance"}, {"NF", "Capacitance"}, {"UF", "Capacitance"}, {"MF", "Capacitance"},
+        {"A", "Current"}, {"MA", "Current"}, {"UA", "Current"},
+        {"DEG", "Temperature"},
     };
 
     if (text_equal(value, "AUTO")) {
         return "Auto Detect";
     }
     if (text_equal(unit, "V") || text_equal(unit, "MV")) {
-        return is_ac ? "Auto \xC2\xB7 AC Voltage" : "Auto \xC2\xB7 DC Voltage";
+        return is_ac ? "AC Voltage" : "DC Voltage";
     }
     for (uint8_t i = 0; i < sizeof(titles) / sizeof(titles[0]); ++i) {
         if (text_equal(unit, titles[i].unit)) {
