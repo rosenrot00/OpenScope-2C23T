@@ -561,7 +561,7 @@ static void msc_test_cbw(uint8_t op, uint32_t lba, uint16_t blocks, uint32_t tag
     uint8_t cbw[31] = {0};
     put_le32(cbw, 0x43425355u);
     put_le32(cbw + 4, tag);
-    put_le32(cbw + 8, op == 0x12 ? 36u : (uint32_t)blocks * MSC_SECTOR_SIZE);
+    put_le32(cbw + 8, op == 0x12 ? 36u : op == 0x03 ? 18u : (uint32_t)blocks * MSC_SECTOR_SIZE);
     cbw[12] = op == 0x2A ? 0 : 0x80;
     cbw[14] = 10;
     cbw[15] = op;
@@ -725,6 +725,65 @@ static void test_msc_read_error(void) {
     uint8_t csw[13];
     pma_read(USB_EP1_TX, csw, sizeof(csw));
     assert(csw[12] == MSC_CSW_FAIL && le32(csw + 8) == MSC_SECTOR_SIZE);
+}
+
+static void msc_expect_status(uint32_t tag, uint8_t status, uint32_t residue) {
+    uint8_t csw[13];
+    assert(USB_PMA16(1u * 8u + 2u) == sizeof(csw));
+    pma_read(USB_EP1_TX, csw, sizeof(csw));
+    assert(le32(csw) == 0x53425355u && le32(csw + 4) == tag);
+    assert(csw[12] == status && le32(csw + 8) == residue);
+}
+
+static void msc_expect_sense(uint8_t key, uint8_t asc) {
+    uint8_t sense[18];
+    msc_test_cbw(0x03, 0, 0, 8);
+    usb_msc_poll();
+    assert(USB_PMA16(1u * 8u + 2u) == sizeof(sense));
+    pma_read(USB_EP1_TX, sense, sizeof(sense));
+    assert(sense[2] == key && sense[12] == asc);
+    ep1_in();
+    msc_expect_status(8, MSC_CSW_OK, 0);
+}
+
+static void test_screenshot_media_refresh(void) {
+    msc_test_setup();
+    raw_update_scan_pending = 1;
+    assert(usb_msc_save_screenshot() == SCREENSHOT_SAVE_BUSY && !msc_unit_attention);
+    raw_update_scan_pending = 0;
+    assert(usb_msc_save_screenshot() == SCREENSHOT_SAVE_OK);
+    assert(msc_unit_attention == MSC_MEDIA_REFRESH);
+    unsigned before_writes = writes;
+
+    // A rejected WRITE still has an OUT phase; none of it may reach W25Q.
+    msc_test_cbw(0x2A, 20, 1, 21);
+    usb_msc_poll();
+    assert(msc_state == MSC_DISCARD_OUT_DATA && msc_discard_remaining == MSC_SECTOR_SIZE);
+    msc_test_write_data(0x5a);
+    msc_expect_status(21, MSC_CSW_FAIL, MSC_SECTOR_SIZE);
+    assert(writes == before_writes && !async_starts);
+    msc_expect_sense(0x02, 0x3a);
+
+    // Do not deliver the CSW as READ data; send it after CLEAR_FEATURE.
+    msc_test_cbw(0x28, 20, 1, 22);
+    usb_msc_poll();
+    assert(msc_state == MSC_WAIT_IN_CLEAR);
+    ep1_in(); // A queued completion must not bypass HALT.
+    assert(msc_state == MSC_WAIT_IN_CLEAR);
+    uint8_t clear[] = {0x02, 1, 0, 0, 0x81, 0, 0, 0};
+    USB_EPR(1) = 1u | (USB_STAT_STALL << 4);
+    usb_handle_setup(clear);
+    msc_expect_status(22, MSC_CSW_FAIL, MSC_SECTOR_SIZE);
+    msc_expect_sense(0x02, 0x3a);
+
+    msc_test_cbw(0x00, 0, 0, 23);
+    usb_msc_poll();
+    msc_expect_status(23, MSC_CSW_FAIL, 0);
+    msc_expect_sense(0x06, 0x28);
+    msc_test_cbw(0x00, 0, 0, 24);
+    usb_msc_poll();
+    msc_expect_status(24, MSC_CSW_OK, 0);
+    assert(!msc_unit_attention && usb_cdc_is_configured());
 }
 
 static void test_usb_link_activity(void) {
@@ -1000,6 +1059,7 @@ int main(void) {
     test_msc_rx_handoff();
     test_bulk_reset_recovery();
     test_msc_read_error();
+    test_screenshot_media_refresh();
     test_usb_link_activity();
     test_failed_update_status_survives_cleanup();
     puts("USB MSC: cooperative durable writes, reset ownership, short packets, read errors and link expiry passed");
