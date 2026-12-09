@@ -95,7 +95,7 @@ static void test_stock_decoding(void) {
     reading(3, "1234", 0, 0, 0x20, 0, "1234.0", "OHM");
     reading(1, "1234", 0, 0, 0, 2, "1234", "V");
     reading(12, "1234", 2, 0x10, 0, 1, "1.234", "UA");
-    assert(strcmp(dmm_live_display_value(), "1.2340") == 0);
+    assert(strcmp(dmm_live_display_value(), "1.234") == 0);
     assert(strcmp(dmm_live_display_unit(), "uA") == 0);
     reading(10, "1234", 2, 0, 1, 1, "1.234", "MA");
     assert(strcmp(dmm_live_display_unit(), "mA") == 0);
@@ -767,8 +767,45 @@ static void test_format_millivolts(void) {
     assert(!strcmp(text, "0.00 V"));
 }
 
+static void test_ch1_resets_statistics(void) {
+    uint8_t zero[9], high[9];
+
+    setup(1);
+    dmm_stats_reset();
+    make_frame("0000", 2, 0, 0, 2, zero);
+    make_frame("1200", 2, 0, 0, 2, high);
+
+    (void)parse_frame(zero);
+    dmm_stats_update();
+    (void)parse_frame(high);
+    dmm_stats_update();
+    assert(dmm_stats.valid && dmm_stats.run.count == 2u);
+    assert(dmm_stats.run.min == 0 && dmm_stats.run.max == 1200);
+
+    dmm_reset_statistics();
+    assert(dmm_stats.valid && dmm_stats.run.count == 1u);
+    assert(dmm_stats.run.min == 1200 && dmm_stats.run.max == 1200);
+    assert(dmm_running_mean(&dmm_stats.run) == 1200);
+
+    dmm_toggle_hold();
+    dmm_reset_statistics();
+    assert(!dmm_stats.valid && dmm_stats.run.count == 0u);
+}
+
+static void test_low_current_keeps_meter_decimals(void) {
+    reading(DMM_MODE_DC_LO_CURR, "0059", 0, 0x10, 0, 1, "59", "UA");
+    assert(strcmp(dmm_display_value(), "59") == 0);
+    assert(strcmp(dmm_live_display_unit(), "uA") == 0);
+
+    reading(DMM_MODE_DC_LO_CURR, "0590", 2, 0, 1, 1, "0.590", "MA");
+    assert(strcmp(dmm_display_value(), "0.590") == 0);
+    assert(strcmp(dmm_live_display_unit(), "mA") == 0);
+}
+
 int main(void) {
     test_format_millivolts();
+    test_ch1_resets_statistics();
+    test_low_current_keeps_meter_decimals();
     test_hold_freezes_statistics();
     test_hold_keeps_relative_value();
     test_average_follows_readings();
