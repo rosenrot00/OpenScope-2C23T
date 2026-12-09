@@ -411,9 +411,60 @@ static void test_sweep_off_restores_carrier(void) {
 static void test_frequency_step_redraws_card(void) {
     setup();
     ui.gen_param = GEN_PARAM_FREQ;
-    gen_freq_edit_pos = 0;
+    gen_freq_edit_pos = GEN_FREQ_EDIT_DIGITS - 1u;
     assert(gen_adjust_current_value(1, 0) == 2);
-    assert(ui.gen_freq_hz != 1000u);
+    assert(ui.gen_freq_hz == 1001u);
+    siggen_shutdown();
+}
+
+static void test_frequency_editor_hz(void) {
+    const uint32_t panel_up = KEY_DOWN, panel_down = KEY_UP;
+    char digits[GEN_FREQ_EDIT_DIGITS + 1u];
+    setup();
+    ui_gen_set_wave(SIGGEN_WAVE_SQUARE);
+    ui_handle_keys(KEY_MOVE);
+    ui_handle_keys(KEY_F2);
+    assert(ui.gen_param == GEN_PARAM_FREQ && gen_freq_edit_pos == 0);
+
+    for (uint32_t step = 1000000, pos = 0; step; step /= 10, ++pos) {
+        assert(ui.gen_param == GEN_PARAM_FREQ && gen_freq_edit_pos == pos);
+        ui_gen_set_frequency(1);
+        ui_handle_keys(panel_up);
+        assert(ui_gen_frequency() == 1 + step && tuning_word == fpga_phase_increment(1 + step));
+        if (step > 1) ui_handle_keys(pos & 1u ? KEY_F2 : KEY_RIGHT);
+    }
+
+    ui_gen_set_frequency(9999);
+    format_gen_freq_digits(digits);
+    assert(!strcmp(digits, "0009999"));
+    ui_handle_keys(panel_up);
+    assert(ui_gen_frequency() == 10000);
+    ui_handle_keys(panel_down);
+    assert(ui_gen_frequency() == 9999);
+
+    ui_gen_set_frequency(1250000);
+    ui_handle_keys(panel_up);
+    assert(ui_gen_frequency() == 1250001);
+    format_gen_freq_digits(digits);
+    assert(!strcmp(digits, "1250001"));
+
+    ui_gen_set_frequency(1999999);
+    ui_handle_keys(panel_up);
+    ui_handle_keys(panel_up);
+    assert(ui_gen_frequency() == GEN_MAX_FREQ_HZ && tuning_word == fpga_phase_increment(GEN_MAX_FREQ_HZ));
+    format_gen_freq_digits(digits);
+    assert(!strcmp(digits, "2000000"));
+    ui_gen_set_frequency(1);
+    ui_handle_keys(panel_down);
+    assert(ui_gen_frequency() == GEN_MIN_FREQ_HZ);
+    format_gen_freq_digits(digits);
+    assert(!strcmp(digits, "0000001"));
+
+    ui_handle_keys(KEY_RIGHT);
+    assert(ui.gen_param == GEN_PARAM_DUTY && gen_freq_edit_pos == 0);
+    ui_handle_keys(KEY_F2);
+    ui_handle_keys(KEY_LEFT);
+    assert(ui.gen_param == GEN_PARAM_WAVE && ui_gen_frequency() == 1);
     siggen_shutdown();
 }
 
@@ -904,6 +955,7 @@ int main(void) {
     test_sweep_units();
     test_sweep_off_restores_carrier();
     test_frequency_step_redraws_card();
+    test_frequency_editor_hz();
     test_bode_units();
     test_mode_menu_keys();
     test_settings_export();

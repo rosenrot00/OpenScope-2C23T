@@ -118,6 +118,47 @@ static void test_low_current_bar(void) {
     assert(frame_buffer[y * LCD_WIDTH + DMM_IN_X + 200u] == D_ACCENT);
 }
 
+static void test_gen_frequency_layout(void) {
+    uint16_t digit_w = gfx_text_width(&font_medium, "0");
+    uint16_t comma_w = gfx_text_width(&font_medium, ",");
+    assert(5u + GEN_FREQ_EDIT_DIGITS * digit_w + 2u * comma_w + 2u + gfx_text_width(&font_small, "Hz") <= GEN_FREQ_CHIP_W - 4u);
+    assert(12u + GEN_DUTY_EDIT_DIGITS * digit_w + 2u + gfx_text_width(&font_medium, "%") <= GEN_DUTY_CHIP_W - 3u);
+    assert(18u + GEN_AMP_EDIT_DIGITS * digit_w + 2u + gfx_text_width(&font_medium, ".V") <= GEN_AMP_CHIP_W - 3u);
+    assert(GEN_OUTPUT_X + GEN_OUTPUT_W == LCD_WIDTH - GEN_PARAM_ROW_X);
+
+    ui.mode = UI_MODE_GEN;
+    ui.overlay = UI_OVERLAY_NONE;
+    ui.gen_wave = SIGGEN_WAVE_SQUARE;
+    ui.gen_param = GEN_PARAM_FREQ;
+    ui.gen_freq_hz = GEN_MAX_FREQ_HZ;
+    gen_freq_edit_pos = GEN_FREQ_EDIT_DIGITS - 1u;
+    render(UI_RENDER_FULL);
+    uint16_t first_digit = GEN_PARAM_ROW_X + GEN_WAVE_CHIP_W + GEN_PARAM_CHIP_GAP + 5u;
+    uint16_t commas[] = {first_digit + digit_w, first_digit + 4u * digit_w + comma_w};
+    uint16_t fill = gfx_blend(D_GEN, D_BG, 3);
+    for (size_t i = 0; i < sizeof(commas) / sizeof(commas[0]); ++i) {
+        unsigned ink = 0;
+        for (uint16_t y = Y_SOFT + 26u; y < Y_SOFT + 33u; ++y) {
+            for (uint16_t x = commas[i]; x < commas[i] + comma_w; ++x) {
+                ink += frame_buffer[y * LCD_WIDTH + x] != fill;
+            }
+        }
+        assert(ink);
+    }
+    static const uint16_t gaps[] = {
+        GEN_PARAM_ROW_X + GEN_WAVE_CHIP_W,
+        GEN_PARAM_ROW_X + GEN_WAVE_CHIP_W + GEN_PARAM_CHIP_GAP + GEN_FREQ_CHIP_W,
+        GEN_OUTPUT_X - GEN_PARAM_CHIP_GAP,
+    };
+    for (uint16_t y = Y_SOFT + 4u; y < Y_SOFT + 36u; ++y) {
+        for (size_t i = 0; i < sizeof(gaps) / sizeof(gaps[0]); ++i) {
+            for (uint16_t x = gaps[i]; x < gaps[i] + GEN_PARAM_CHIP_GAP; ++x) {
+                assert(frame_buffer[y * LCD_WIDTH + x] == D_BG);
+            }
+        }
+    }
+}
+
 static void assert_dmm_matches_full(void) {
     render(UI_RENDER_FULL);
     assert(!memcmp(previous_frame, frame_buffer, sizeof(previous_frame)));
@@ -762,6 +803,7 @@ int main(void) {
     test_held_arrow_does_not_race_through_meter_modes();
     test_menu_back_to_same_tool_keeps_state();
     test_low_current_bar();
+    test_gen_frequency_layout();
     test_dmm_damage();
     test_bar_ratios();
     test_status_snapshot();

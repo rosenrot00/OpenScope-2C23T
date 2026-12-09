@@ -74,7 +74,7 @@ typedef struct {
     uint8_t siggen_param;
     uint8_t siggen_duty_percent;
     uint8_t siggen_amp_tenths_v;
-    uint8_t siggen_freq_unit;
+    uint8_t siggen_freq_unit; // Retained for older firmware; the editor now uses Hz.
     uint8_t siggen_running;
     uint32_t siggen_freq_hz;
     uint16_t scope_bias[SETTINGS_SCOPE_CHANNEL_COUNT][SETTINGS_SCOPE_RANGE_COUNT];

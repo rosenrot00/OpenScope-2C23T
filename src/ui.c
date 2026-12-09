@@ -29,7 +29,6 @@
 #define GEN_DEFAULT_AMP_TENTHS 33u
 #define GEN_DEFAULT_DUTY_PERCENT 50u
 #define GEN_DEFAULT_FREQ_HZ 1000u
-#define GEN_DEFAULT_FREQ_UNIT 0u
 #define GEN_MIN_FREQ_HZ 1u
 #define GEN_MAX_FREQ_HZ 2000000u
 #define GEN_DEFAULT_PARAM 1u
@@ -37,12 +36,14 @@
 #define UI_PARAM_CHIP_W 72u
 #define UI_PARAM_CHIP_GAP 6u
 #define GEN_PARAM_ROW_X UI_PARAM_ROW_X
-#define GEN_PARAM_CHIP_W UI_PARAM_CHIP_W
 #define GEN_PARAM_CHIP_GAP UI_PARAM_CHIP_GAP
-#define GEN_OUTPUT_X (GEN_PARAM_ROW_X + (GEN_PARAM_CHIP_W + GEN_PARAM_CHIP_GAP) * 3u)
-#define GEN_OUTPUT_W GEN_PARAM_CHIP_W
-#define GEN_FREQ_EDIT_DIGITS 4u
-#define GEN_FREQ_EDIT_UNIT 4u
+#define GEN_WAVE_CHIP_W 72u
+#define GEN_FREQ_CHIP_W 96u
+#define GEN_DUTY_CHIP_W 58u
+#define GEN_AMP_CHIP_W 62u
+#define GEN_OUTPUT_X (GEN_PARAM_ROW_X + GEN_WAVE_CHIP_W + GEN_FREQ_CHIP_W + GEN_DUTY_CHIP_W + 3u * GEN_PARAM_CHIP_GAP)
+#define GEN_OUTPUT_W GEN_AMP_CHIP_W
+#define GEN_FREQ_EDIT_DIGITS 7u
 #define GEN_FREQ_UNIT_COUNT 3u
 #define GEN_DUTY_EDIT_DIGITS 3u
 #define GEN_AMP_EDIT_DIGITS 2u
@@ -279,7 +280,6 @@ static uint8_t dmm_rel_active;
 static uint8_t dmm_live_wire_alert;
 static uint8_t beep_preview_requested;
 static uint8_t gen_freq_edit_pos;
-static uint8_t gen_freq_unit = GEN_DEFAULT_FREQ_UNIT;
 static uint8_t gen_deferred_apply;
 static uint16_t gen_deferred_apply_ms;
 static uint8_t gen_output_applied;
@@ -849,50 +849,6 @@ static uint16_t gen_freq_unit_max_value(uint8_t unit) {
     return (uint16_t)max_value;
 }
 
-static uint16_t gen_freq_editor_value(void) {
-    uint32_t multiplier = gen_freq_unit_multiplier(gen_freq_unit);
-    uint32_t value = ui.gen_freq_hz / multiplier;
-    uint16_t max_value = gen_freq_unit_max_value(gen_freq_unit);
-
-    if (value < 1u) {
-        value = 1u;
-    } else if (value > max_value) {
-        value = max_value;
-    }
-    return (uint16_t)value;
-}
-
-static void gen_freq_set_editor_value(uint16_t value) {
-    uint16_t max_value = gen_freq_unit_max_value(gen_freq_unit);
-    uint32_t hz;
-
-    if (value < 1u) {
-        value = 1u;
-    } else if (value > max_value) {
-        value = max_value;
-    }
-    hz = (uint32_t)value * gen_freq_unit_multiplier(gen_freq_unit);
-    if (hz < GEN_MIN_FREQ_HZ) {
-        hz = GEN_MIN_FREQ_HZ;
-    } else if (hz > GEN_MAX_FREQ_HZ) {
-        hz = GEN_MAX_FREQ_HZ;
-    }
-    ui.gen_freq_hz = hz;
-}
-
-static void gen_freq_step_editor_unit(int8_t dir) {
-    uint16_t value = gen_freq_editor_value();
-
-    if (dir > 0) {
-        if (gen_freq_unit + 1u < GEN_FREQ_UNIT_COUNT) {
-            ++gen_freq_unit;
-        }
-    } else if (gen_freq_unit > 0u) {
-        --gen_freq_unit;
-    }
-    gen_freq_set_editor_value(value);
-}
-
 static void freq_sync_display_unit(uint8_t *unit, uint32_t hz) {
     if (*unit >= GEN_FREQ_UNIT_COUNT) {
         *unit = 0;
@@ -903,18 +859,13 @@ static void freq_sync_display_unit(uint8_t *unit, uint32_t hz) {
     }
 }
 
-static void gen_freq_sync_editor_unit(void) {
-    freq_sync_display_unit(&gen_freq_unit, ui.gen_freq_hz);
-}
-
-static void format_gen_freq_digits(char out[5]) {
-    uint16_t value = gen_freq_editor_value();
-
-    out[0] = (char)('0' + (value / 1000u) % 10u);
-    out[1] = (char)('0' + (value / 100u) % 10u);
-    out[2] = (char)('0' + (value / 10u) % 10u);
-    out[3] = (char)('0' + value % 10u);
-    out[4] = 0;
+static void format_gen_freq_digits(char out[GEN_FREQ_EDIT_DIGITS + 1u]) {
+    uint32_t hz = ui.gen_freq_hz;
+    out[GEN_FREQ_EDIT_DIGITS] = 0;
+    for (uint8_t i = GEN_FREQ_EDIT_DIGITS; i > 0; --i) {
+        out[i - 1u] = (char)('0' + hz % 10u);
+        hz /= 10u;
+    }
 }
 
 static uint8_t battery_display_full(void) {
@@ -6942,13 +6893,17 @@ static void draw_gen_output_panel(uint16_t x, uint16_t y, uint16_t w, uint16_t h
     (void)accent;
 }
 
+static void draw_gen_cards(void) {
+    enum { X = 8, Y = 26, H = 172 };
+    draw_gen_wave_card(X, Y, GEN_OUTPUT_X - X - GEN_PARAM_CHIP_GAP, H);
+    draw_gen_output_panel(GEN_OUTPUT_X, Y, GEN_OUTPUT_W, H, D_BG);
+}
+
 // Digit-by-digit editors: fixed-width digits; the place being edited sits
 // on a solid accent block, leading zeros are dimmed.
-// Digit-by-digit editors: fixed-width digits; the place being edited sits
-// on a solid accent block, leading zeros are dimmed.
-static int16_t draw_editor_digits_dot(int16_t x, uint16_t y, const char *digits, uint8_t count,
-                                      int8_t selected, uint8_t dim, int8_t dot_after,
-                                      uint16_t accent, uint16_t fg, uint16_t bg) {
+static int16_t draw_editor_digits(int16_t x, uint16_t y, const char *digits, uint8_t count,
+                                 int8_t selected, uint8_t dim, uint8_t separator_after, const char *separator,
+                                 uint16_t accent, uint16_t fg, uint16_t bg) {
     uint16_t adv = gfx_text_width(&font_medium, "0");
     for (uint8_t i = 0; i < count; ++i) {
         char text[2] = {digits[i], 0};
@@ -6959,8 +6914,8 @@ static int16_t draw_editor_digits_dot(int16_t x, uint16_t y, const char *digits,
             gfx_text(x, (int16_t)y, &font_medium, text, i < dim ? D_DISABLED : fg, bg);
         }
         x = (int16_t)(x + (int16_t)adv);
-        if ((int8_t)i == dot_after) {
-            x = gfx_text(x, (int16_t)y, &font_medium, ".", fg, bg);
+        if (separator_after & (1u << i)) {
+            x = gfx_text(x, (int16_t)y, &font_medium, separator, i < dim ? D_DISABLED : fg, bg);
         }
     }
     return x;
@@ -6968,23 +6923,7 @@ static int16_t draw_editor_digits_dot(int16_t x, uint16_t y, const char *digits,
 
 static void ui_draw_editor_digits(int16_t x, uint16_t y, const char *digits, uint8_t count,
                                   int8_t selected, uint8_t dim, uint16_t accent, uint16_t fg, uint16_t bg) {
-    (void)draw_editor_digits_dot(x, y, digits, count, selected, dim, -1, accent, fg, bg);
-}
-
-static int16_t draw_gen_editor_digits(int16_t x, uint16_t y, const char *digits, uint8_t count,
-                                      int8_t selected, uint8_t dim, int8_t dot_after,
-                                      uint16_t fg, uint16_t bg) {
-    return draw_editor_digits_dot(x, y, digits, count, selected, dim, dot_after, D_GEN, fg, bg);
-}
-
-static void draw_gen_editor_unit(int16_t x, uint16_t y, const char *unit, uint8_t selected, uint16_t fg, uint16_t bg) {
-    if (selected) {
-        uint16_t w = (uint16_t)(gfx_text_width(&font_small, unit) + 4u);
-        gfx_round_rect((uint16_t)(x - 2), (uint16_t)(y + 3u), w, 13, 3, D_GEN, bg);
-        gfx_text(x, (int16_t)(y + 3u), &font_small, unit, D_BG, D_GEN);
-    } else {
-        gfx_text(x, (int16_t)(y + 3u), &font_small, unit, fg, bg);
-    }
+    (void)draw_editor_digits(x, y, digits, count, selected, dim, 0, 0, accent, fg, bg);
 }
 
 static void draw_gen_param_chip(uint16_t x, uint16_t y, uint16_t w, uint8_t param, const char *value) {
@@ -6999,26 +6938,24 @@ static void draw_gen_param_chip(uint16_t x, uint16_t y, uint16_t w, uint8_t para
     if ((param == GEN_PARAM_FREQ && !arbitrary) ||
         (param == GEN_PARAM_DUTY && enabled && !arbitrary) ||
         (param == GEN_PARAM_AMP && enabled)) {
-        char digits[5];
+        char digits[GEN_FREQ_EDIT_DIGITS + 1u];
         int16_t ex;
         bg = ui_chip_frame(x, y, w, D_GEN, active);
         gfx_text((int16_t)(x + 8u), (int16_t)(y + 3u), &font_small, gen_param_labels[param], active ? D_GEN : D_MUTED, bg);
         if (param == GEN_PARAM_FREQ) {
-            static const char *const units[] = {"Hz", "kHz", "MHz"};
-            uint8_t unit = gen_freq_unit < GEN_FREQ_UNIT_COUNT ? gen_freq_unit : 0u;
+            enum { GROUPS_OF_THREE = (1u << 0) | (1u << 3) }; // 0,000,000
             format_gen_freq_digits(digits);
-            ex = draw_gen_editor_digits((int16_t)(x + 7u), vy, digits, GEN_FREQ_EDIT_DIGITS, sel,
-                                        editor_dim_digits(digits, GEN_FREQ_EDIT_DIGITS), -1, fg, bg);
-            draw_gen_editor_unit((int16_t)(ex + 3), vy, units[unit < 3u ? unit : 0u],
-                                 (uint8_t)(active && gen_freq_edit_pos == GEN_FREQ_EDIT_UNIT), fg, bg);
+            ex = draw_editor_digits((int16_t)(x + 5u), vy, digits, GEN_FREQ_EDIT_DIGITS, sel,
+                                    editor_dim_digits(digits, GEN_FREQ_EDIT_DIGITS), GROUPS_OF_THREE, ",", D_GEN, fg, bg);
+            gfx_text((int16_t)(ex + 2), (int16_t)(vy + 3u), &font_small, "Hz", fg, bg);
         } else if (param == GEN_PARAM_DUTY) {
             format_u16_3(gen_clamped_duty(), digits);
-            ex = draw_gen_editor_digits((int16_t)(x + 12u), vy, digits, GEN_DUTY_EDIT_DIGITS, sel,
-                                        editor_dim_digits(digits, GEN_DUTY_EDIT_DIGITS), -1, fg, bg);
+            ex = draw_editor_digits((int16_t)(x + 12u), vy, digits, GEN_DUTY_EDIT_DIGITS, sel,
+                                    editor_dim_digits(digits, GEN_DUTY_EDIT_DIGITS), 0, 0, D_GEN, fg, bg);
             gfx_text((int16_t)(ex + 2), (int16_t)vy, &font_medium, "%", fg, bg);
         } else {
             format_u8_2(gen_clamped_amp_tenths(), digits);
-            ex = draw_gen_editor_digits((int16_t)(x + 18u), vy, digits, GEN_AMP_EDIT_DIGITS, sel, 0, 0, fg, bg);
+            ex = draw_editor_digits((int16_t)(x + 18u), vy, digits, GEN_AMP_EDIT_DIGITS, sel, 0, 1u, ".", D_GEN, fg, bg);
             gfx_text((int16_t)(ex + 2), (int16_t)vy, &font_medium, "V", fg, bg);
         }
         return;
@@ -7070,22 +7007,13 @@ static void draw_gen_param_row(uint16_t x, uint16_t y) {
         }
     }
 
-    draw_gen_param_chip(x, y, GEN_PARAM_CHIP_W, GEN_PARAM_WAVE, gen_wave_names[wave]);
-    draw_gen_param_chip((uint16_t)(x + GEN_PARAM_CHIP_W + GEN_PARAM_CHIP_GAP),
-                        y,
-                        GEN_PARAM_CHIP_W,
-                        GEN_PARAM_FREQ,
-                        freq_val);
-    draw_gen_param_chip((uint16_t)(x + (GEN_PARAM_CHIP_W + GEN_PARAM_CHIP_GAP) * 2u),
-                        y,
-                        GEN_PARAM_CHIP_W,
-                        GEN_PARAM_DUTY,
-                        duty_val);
-    draw_gen_param_chip((uint16_t)(x + (GEN_PARAM_CHIP_W + GEN_PARAM_CHIP_GAP) * 3u),
-                        y,
-                        GEN_PARAM_CHIP_W,
-                        GEN_PARAM_AMP,
-                        amp_val);
+    draw_gen_param_chip(x, y, GEN_WAVE_CHIP_W, GEN_PARAM_WAVE, gen_wave_names[wave]);
+    x += GEN_WAVE_CHIP_W + GEN_PARAM_CHIP_GAP;
+    draw_gen_param_chip(x, y, GEN_FREQ_CHIP_W, GEN_PARAM_FREQ, freq_val);
+    x += GEN_FREQ_CHIP_W + GEN_PARAM_CHIP_GAP;
+    draw_gen_param_chip(x, y, GEN_DUTY_CHIP_W, GEN_PARAM_DUTY, duty_val);
+    x += GEN_DUTY_CHIP_W + GEN_PARAM_CHIP_GAP;
+    draw_gen_param_chip(x, y, GEN_AMP_CHIP_W, GEN_PARAM_AMP, amp_val);
 }
 
 static void ui_draw_gen_sweep_menu(void) {
@@ -7130,8 +7058,7 @@ static void ui_draw_gen_sweep_menu(void) {
 static void draw_generator_immersive(void) {
     lcd_rect(0, 0, LCD_WIDTH, LCD_HEIGHT, D_BG);
     ui_draw_status_bar("Signal Generator", D_GEN);
-    draw_gen_wave_card(8, 26, 226, 172);
-    draw_gen_output_panel(240, 26, 72, 172, D_BG);
+    draw_gen_cards();
     lcd_rect(0, Y_SOFT, LCD_WIDTH, H_SOFT, D_BG);
     draw_gen_param_row(GEN_PARAM_ROW_X, (uint16_t)(Y_SOFT + 4u));
     ui_draw_gen_sweep_menu();
@@ -7825,8 +7752,7 @@ static void ui_draw_gen_preview_params_scene(void) {
         ui_draw_local_change_scene();
         return;
     }
-    draw_gen_wave_card(8, 26, 226, 172);
-    draw_gen_output_panel(240, 26, 72, 172, D_BG);
+    draw_gen_cards();
     draw_gen_param_row(GEN_PARAM_ROW_X, (uint16_t)(Y_SOFT + 4u));
 }
 
@@ -8069,7 +7995,6 @@ static void ui_switch_mode(ui_mode_t mode) {
         gen_resume_after_dmm(old_mode);
         ui.running = gen_running;
         gen_freq_edit_pos = 0;
-        gen_freq_sync_editor_unit();
         gen_prepare_state();
         gen_deferred_apply = 0;
         gen_deferred_apply_ms = 0;
@@ -8114,7 +8039,6 @@ void ui_init(void) {
     ui.gen_duty_percent = GEN_DEFAULT_DUTY_PERCENT;
     ui.gen_amp_tenths_v = GEN_DEFAULT_AMP_TENTHS;
     ui.gen_freq_hz = GEN_DEFAULT_FREQ_HZ;
-    gen_freq_unit = GEN_DEFAULT_FREQ_UNIT;
     gen_freq_edit_pos = 0;
 
     ui.mode = UI_MODE_DMM;
@@ -8236,9 +8160,6 @@ static void gen_step_param(int8_t dir) {
         cycle_u8(&ui.gen_param, GEN_PARAM_COUNT, dir);
     } while (!gen_param_available(ui.gen_param));
     gen_freq_edit_pos = 0;
-    if (ui.gen_param == GEN_PARAM_FREQ && ui.gen_wave != SIGGEN_WAVE_ARBITRARY) {
-        gen_freq_sync_editor_unit();
-    }
 }
 
 static void gen_select_param(uint8_t param) {
@@ -8246,9 +8167,6 @@ static void gen_select_param(uint8_t param) {
         ui.gen_param = param;
     }
     gen_freq_edit_pos = 0;
-    if (ui.gen_param == GEN_PARAM_FREQ && ui.gen_wave != SIGGEN_WAVE_ARBITRARY) {
-        gen_freq_sync_editor_unit();
-    }
 }
 
 static uint8_t gen_param_edit_last_pos(uint8_t param) {
@@ -8256,7 +8174,7 @@ static uint8_t gen_param_edit_last_pos(uint8_t param) {
         return 0;
     }
     if (param == GEN_PARAM_FREQ) {
-        return GEN_FREQ_EDIT_UNIT;
+        return GEN_FREQ_EDIT_DIGITS - 1u;
     }
     if (param == GEN_PARAM_DUTY) {
         return (uint8_t)(GEN_DUTY_EDIT_DIGITS - 1u);
@@ -8298,31 +8216,17 @@ static void gen_select_or_advance_param(uint8_t param) {
     if (ui.gen_param == param && gen_param_has_editor(param)) {
         gen_advance_editor_or_param(1);
     } else {
-        if (param < GEN_PARAM_COUNT && gen_param_available(param)) {
-            ui.gen_param = param;
-        }
-        gen_freq_edit_pos = 0;
-        if (ui.gen_param == GEN_PARAM_FREQ && ui.gen_wave != SIGGEN_WAVE_ARBITRARY) {
-            gen_freq_sync_editor_unit();
-        }
+        gen_select_param(param);
     }
 }
 
 static void gen_adjust_frequency(int8_t dir) {
-    if (gen_freq_edit_pos == GEN_FREQ_EDIT_UNIT) {
-        gen_freq_step_editor_unit(dir);
-    } else {
-        static const uint16_t place_values[GEN_FREQ_EDIT_DIGITS] = {1000u, 100u, 10u, 1u};
-        int32_t value = (int32_t)gen_freq_editor_value();
-        uint16_t place = place_values[gen_freq_edit_pos];
-
-        if (dir > 0) {
-            value += place;
-        } else {
-            value -= place;
-        }
-        gen_freq_set_editor_value(value < 1 ? 1u : (uint16_t)value);
-    }
+    static const int32_t place_hz[GEN_FREQ_EDIT_DIGITS] = {1000000, 100000, 10000, 1000, 100, 10, 1};
+    uint8_t pos = gen_freq_edit_pos < GEN_FREQ_EDIT_DIGITS ? gen_freq_edit_pos : GEN_FREQ_EDIT_DIGITS - 1u;
+    int32_t hz = (int32_t)ui.gen_freq_hz + (dir > 0 ? place_hz[pos] : -place_hz[pos]);
+    if (hz < (int32_t)GEN_MIN_FREQ_HZ) hz = GEN_MIN_FREQ_HZ;
+    if (hz > (int32_t)GEN_MAX_FREQ_HZ) hz = GEN_MAX_FREQ_HZ;
+    ui.gen_freq_hz = (uint32_t)hz;
 }
 
 static void gen_adjust_duty(int8_t dir) {
@@ -8513,7 +8417,6 @@ void ui_note_runtime_settings(void) {
     ui_settings.siggen_param = ui.gen_param;
     ui_settings.siggen_duty_percent = ui.gen_duty_percent;
     ui_settings.siggen_amp_tenths_v = ui.gen_amp_tenths_v;
-    ui_settings.siggen_freq_unit = gen_freq_unit;
     ui_settings.siggen_running = 0;
     ui_settings.siggen_freq_hz = ui.gen_freq_hz;
     ui_settings.siggen_sweep_mode = gen_sweep_mode;
@@ -8928,7 +8831,6 @@ static void ui_apply_saved_runtime_settings(void) {
     ui.gen_duty_percent = ui_settings.siggen_duty_percent;
     ui.gen_amp_tenths_v = ui_settings.siggen_amp_tenths_v;
     ui.gen_freq_hz = ui_settings.siggen_freq_hz;
-    gen_freq_unit = ui_settings.siggen_freq_unit;
     gen_sweep_mode = ui_settings.siggen_sweep_mode;
     gen_sweep_ms = (uint16_t)ui_settings.siggen_sweep_ms;
     siggen_sweep_start_hz = ui_settings.siggen_sweep_start_hz;
