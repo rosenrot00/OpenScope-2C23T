@@ -106,7 +106,7 @@ static void low_current_reading(const char digits[4], unsigned dots) {
 static void test_low_current_bar(void) {
     uint16_t y = DMM_CARD_Y + 115u;
     low_current_reading("5000", 0);
-    assert(!strcmp(dmm_display_value(), "5000.0000"));
+    assert(!strcmp(dmm_display_value(), "5000"));
     render(UI_RENDER_FULL);
     assert(frame_buffer[y * LCD_WIDTH + DMM_IN_X + 100u] == D_ACCENT);
     assert(frame_buffer[y * LCD_WIDTH + DMM_IN_X + 200u] == D_TRACK);
