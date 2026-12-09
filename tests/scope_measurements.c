@@ -31,10 +31,12 @@ static const uint8_t *capture_input;
 uint32_t board_wall_cycles(void) { return test_cycles; }
 
 void scope_hw_arm(void) { ++arm_count; }
-#if HW_TARGET_HW40
 static char tx_meta[280], tx_ch2[620];
 static unsigned tx_count;
-uint8_t usb_cdc_is_configured(void) { return 1; }
+static uint8_t cdc_connected = 1;
+static usb_cdc_stream_t cdc_stream_state = USB_CDC_STREAM_READY;
+uint8_t usb_cdc_is_configured(void) { return cdc_connected; }
+usb_cdc_stream_t usb_cdc_stream_state(void) { return cdc_stream_state; }
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
     ++tx_count;
     if (tx_count == 1) {
@@ -48,6 +50,7 @@ void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
     }
 }
 
+#if HW_TARGET_HW40
 static unsigned pause_count;
 #endif
 void lcd_flush_pending(void) {
@@ -157,6 +160,9 @@ static void setup(void) {
     scope_h_pos = 0;
     scope_measure_hist_ready = 0;
     scope_measure_hist_pos = 0;
+    scope_measure_visible = 1;
+    scope_measure_mask[0] = scope_measure_mask[1] = scope_measure_bit(SCOPE_MEASURE_VPP);
+    scope_stream_active = 0;
     scope_slow_roll_count = 0;
     scope_roll_display_offset = 0;
     for (uint8_t ch = 0; ch < 2; ++ch) {
@@ -337,6 +343,55 @@ static void test_mean(void) {
     scope_ch_enabled[1] = 0;
     scope_slow_roll_update_stats();
     assert(scope_filtered_mean_mv(1) == 0);
+}
+
+static void test_optional_frequency(void) {
+    setup();
+    ui.scope_timebase = 15;
+    scope_measure_visible = 0;
+    scope_ch_enabled[1] = 0;
+    fill_square(256, 64, 96, 160);
+    scope_compute_stats();
+    assert(!scope_freq_window.known && scope_min_raw[1] == 128 && scope_max_raw[1] == 128 &&
+           scope_avg_raw[1] == 128 && !scope_sq_sum_raw[1]);
+    float expected = scope_estimate_freq_hz_window(0, SCOPE_CAPTURE_GUARD, SCOPE_CAPTURE_VALID_END,
+                                                   scope_min_raw[0], scope_max_raw[0]);
+    assert(expected > 0 && scope_filtered_freq_hz(0) == expected && scope_freq_window.known == 1);
+    assert(!scope_filtered_freq_hz(1));
+    scope_measure_visible = 1;
+    scope_measure_mask[0] = scope_measure_bit(SCOPE_MEASURE_FREQ);
+    scope_compute_stats();
+    assert(scope_freq_window.known == 1 && scope_filtered_freq_hz(0) == expected);
+}
+
+static void test_stream_flow(void) {
+    setup();
+    cdc_connected = 0;
+    tx_count = 0;
+    scope_stream_telemetry(500);
+    assert(!tx_count && !scope_stream_active);
+    cdc_connected = 1;
+    cdc_stream_state = USB_CDC_STREAM_PROBE;
+    scope_compute_stats();
+    scope_stream_telemetry(80);
+    assert(tx_count == 1 && !scope_stream_active);
+    cdc_stream_state = USB_CDC_STREAM_BLOCKED;
+    tx_count = 0;
+    for (unsigned i = 0; i < 10; ++i) scope_stream_telemetry(80);
+    assert(!tx_count && !scope_stream_active);
+    cdc_stream_state = USB_CDC_STREAM_READY;
+    scope_stream_telemetry(1);
+    assert(tx_count == 3 && scope_stream_active && strlen(tx_ch2) == 610);
+    cdc_stream_state = USB_CDC_STREAM_BLOCKED;
+    tx_count = 0;
+    scope_stream_telemetry(100);
+    assert(!tx_count && scope_stream_active);
+    scope_stream_telemetry(200);
+    assert(!tx_count && !scope_stream_active);
+    cdc_connected = 0;
+    scope_stream_telemetry(0);
+    cdc_connected = 1;
+    cdc_stream_state = USB_CDC_STREAM_READY;
 }
 
 static void test_math(void) {
@@ -1038,6 +1093,8 @@ static void test_roll_transitions(void) {
 }
 
 int main(void) {
+    test_optional_frequency();
+    test_stream_flow();
     test_roll_transitions();
     scope_trace_line(0, -20, 100, -10, 0, 50, 0xabcd);
     scope_trace_line(0, 51, 100, 60, 0, 50, 0xabcd);

@@ -484,6 +484,24 @@ static void test_cdc_command_dispatch(void) {
     puts("USB CDC deferred dispatch, numeric bounds and whole-line overflow checks passed");
 }
 
+static void test_cdc_stream_ready(void) {
+    static const uint8_t probe[] = "$SCOPE,1mS,1V,1V,0,0,0,0,0,1,1\r\n";
+    usb_configured = 1;
+    usb_suspended = 0;
+    cdc_reset_tx();
+    assert(usb_cdc_stream_state() == USB_CDC_STREAM_PROBE);
+    usb_cdc_send_bytes(probe, sizeof(probe) - 1u);
+    assert(cdc_tx_head == cdc_tx_tail && usb_cdc_stream_state() == USB_CDC_STREAM_BLOCKED);
+    cdc_tx_complete();
+    assert(usb_cdc_stream_state() == USB_CDC_STREAM_READY);
+    usb_suspended = 1;
+    assert(usb_cdc_stream_state() == USB_CDC_STREAM_BLOCKED);
+    usb_suspended = 0;
+    cdc_reset_tx();
+    assert(usb_cdc_stream_state() == USB_CDC_STREAM_PROBE);
+    usb_configured = 0;
+}
+
 static void msc_test_setup(void) {
     (void)setup(512, FAT_TYPE_12, 1);
     usb_ready = usb_configured = 1;
@@ -1051,6 +1069,7 @@ int main(void) {
     test_screenshot_failure_reasons();
     test_storage_busy();
     test_cdc_command_dispatch();
+    test_cdc_stream_ready();
     test_cdc_mode_and_duty();
     test_deferred_msc_write();
     test_msc_write_failure();

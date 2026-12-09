@@ -108,6 +108,7 @@ uint8_t dmm_unit_is_fahrenheit(void) { return 0; }
 uint8_t dmm_reading_is_ac(void) { return 0; }
 const char *dmm_status_text(void) { return ""; }
 uint8_t dmm_reading_is_real(void) { return 0; }
+uint8_t dmm_diode_continuity_active(void) { return 0; }
 uint8_t dmm_live_wire_active(void) { return 0; }
 void lcd_render(lcd_render_fn_t fn, void *ctx) { (void)fn; (void)ctx; }
 void lcd_defer_panel(uint8_t defer) { (void)defer; }

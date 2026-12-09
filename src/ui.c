@@ -329,6 +329,11 @@ static float scope_measure_freq_hist[2][SCOPE_MEASURE_WINDOW];
 static int32_t scope_measure_mean_hist[2][SCOPE_MEASURE_WINDOW];
 static uint8_t scope_measure_hist_pos;
 static uint8_t scope_measure_hist_ready;
+static struct {
+    uint16_t start, count, roll_seq;
+    uint8_t roll, known;
+} scope_freq_window;
+static uint8_t scope_stream_active;
 static uint8_t scope_ch_enabled[2] = {1, 1};
 static uint8_t scope_probe_x10[2];
 static uint8_t scope_vdiv_ch[2];
@@ -3500,9 +3505,13 @@ enum {
     DMM_STATUS_H = 22,
     DMM_CARD_Y = 26,
     DMM_CARD_H = 136,
+    DMM_VALUE_Y = DMM_CARD_Y + 27,
+    DMM_BAR_Y = DMM_CARD_Y + 113,
     DMM_TALL_H = 178,
     DMM_STATS_Y = 168,
     DMM_STATS_H = 36,
+    DMM_STAT_WIDTH = 98,
+    DMM_STAT_STEP = 103,
     DMM_KEYS_Y = 210,
     DMM_KEYS_H = 26,
 };
@@ -3759,11 +3768,11 @@ static const char *dmm_card_title(void) {
     return dmm_auto_title(dmm_unit_text(), dmm_value_text(), dmm_reading_is_ac());
 }
 
-static void dmm_draw_card_header(uint16_t card_color, uint16_t title_color, uint8_t warning) {
+static void dmm_draw_card_header(const char *title, uint16_t card_color, uint8_t warning, uint8_t closed) {
     int16_t right = (int16_t)(DMM_X + DMM_W - 12);
     int16_t title_end;
 
-    title_end = gfx_text(DMM_IN_X, DMM_CARD_Y + 7, &font_medium, dmm_card_title(), title_color, card_color);
+    title_end = gfx_text(DMM_IN_X, DMM_CARD_Y + 7, &font_medium, title, D_SUB, card_color);
 
     if (dmm_hold_active) {
         dmm_draw_pill_icon(right, DMM_CARD_Y + 8, ICON_PAUSE_SM, "HOLD", D_TEXT, D_BG, card_color, &right); // amber means CAUTION
@@ -3786,13 +3795,10 @@ static void dmm_draw_card_header(uint16_t card_color, uint16_t title_color, uint
             dmm_icon(x, DMM_CARD_Y + 8, ICON_PLUG_SM, D_AMBER, card_color);
             gfx_text((int16_t)(x + 15), DMM_CARD_Y + 9, &font_small, label, D_AMBER, card_color);
         }
-    } else if (ui.dmm_mode == DMM_MODE_DIODE && !dmm_hold_active && dmm_has_reading()) {
-        // Continuity state: a small tag; the reading itself stays the big number.
+    } else if (closed) {
+        // An open circuit already reads OL.
         int16_t x = (int16_t)(title_end + 8);
-        // Only the closed state gets a tag: an open circuit already reads OL.
-        if (dmm_diode_continuity_active()) {
-            dmm_draw_tag_left(x, DMM_CARD_Y + 8, 0, "CLOSED", D_GREEN, D_BG, card_color);
-        }
+        dmm_draw_tag_left(x, DMM_CARD_Y + 8, 0, "CLOSED", D_GREEN, D_BG, card_color);
     }
 }
 
@@ -3830,25 +3836,41 @@ static uint16_t dmm_bar_length(uint32_t magnitude, uint32_t full_scale, uint16_t
 // Bar graph of the reading against the meter's current range. Positive
 // readings fill from the left on a 0..range axis, negative ones from the
 // right on a -range..0 axis. In REL the bar is centred on zero.
-static void dmm_draw_bar(const char *value, const char *unit, uint16_t card_color, uint16_t fill_color) {
-    enum { BAR_Y = DMM_CARD_Y + 113, LABEL_Y = DMM_CARD_Y + 120 };
+typedef struct {
+    int32_t scale;
+    uint16_t length;
+    uint8_t negative;
+} dmm_bar_readout_t;
+
+static dmm_bar_readout_t dmm_bar_readout(const char *value) {
+    dmm_bar_readout_t bar = {0};
     uint8_t decimals = dmm_stat_decimals();
     int32_t fs = dmm_range_full_scale(decimals);
     int32_t v = 0;
-    int32_t mag;
+
+    if (!fs || !dmm_text_is_number(value) || !parse_fixed_decimal(value[0] == '+' ? value + 1 : value, decimals, &v)) {
+        return bar;
+    }
+    bar.scale = fs;
+    bar.negative = v < 0;
+    bar.length = dmm_bar_length((uint32_t)(v < 0 ? -v : v), fs, dmm_rel_active ? DMM_IN_W / 2u : DMM_IN_W);
+    return bar;
+}
+
+static void dmm_draw_bar(dmm_bar_readout_t bar, const char *unit, uint16_t card_color, uint16_t fill_color) {
+    enum { BAR_Y = DMM_BAR_Y, LABEL_Y = DMM_BAR_Y + 7 };
+    uint8_t decimals = dmm_stat_decimals();
+    int32_t fs = bar.scale;
+    uint16_t len = bar.length;
     char label[24];
 
     gfx_round_rect(DMM_IN_X, BAR_Y, DMM_IN_W, 6, 3, D_TRACK, card_color);
-    if (!fs || !dmm_text_is_number(value) || !parse_fixed_decimal(value[0] == '+' ? value + 1 : value, decimals, &v)) {
-        return;
-    }
-    mag = v < 0 ? -v : v;
+    if (!fs) return;
 
     if (dmm_rel_active) {
         uint16_t half = DMM_IN_W / 2u;
-        uint16_t len = dmm_bar_length((uint32_t)mag, (uint32_t)fs, half);
         if (len) {
-            gfx_round_rect(v < 0 ? (uint16_t)(DMM_IN_X + half - len) : (uint16_t)(DMM_IN_X + half),
+            gfx_round_rect(bar.negative ? (uint16_t)(DMM_IN_X + half - len) : (uint16_t)(DMM_IN_X + half),
                            BAR_Y, len, 6, len < 6u ? 0u : 3u, fill_color, D_TRACK);
         }
         lcd_rect(DMM_IN_X + half - 1u, BAR_Y - 3u, 2, 12, D_TEXT);
@@ -3863,15 +3885,14 @@ static void dmm_draw_bar(const char *value, const char *unit, uint16_t card_colo
     }
 
     {
-        uint16_t len = dmm_bar_length((uint32_t)mag, (uint32_t)fs, DMM_IN_W);
         if (len) {
-            gfx_round_rect(v < 0 ? (uint16_t)(DMM_IN_X + DMM_IN_W - len) : DMM_IN_X, BAR_Y, len, 6,
+            gfx_round_rect(bar.negative ? (uint16_t)(DMM_IN_X + DMM_IN_W - len) : DMM_IN_X, BAR_Y, len, 6,
                            len < 6u ? 0u : 3u, fill_color, D_TRACK);
         }
         for (uint8_t i = 1; i < 4u; ++i) {
             lcd_rect((uint16_t)(DMM_IN_X + DMM_IN_W * i / 4u), BAR_Y + 8u, 1, 3, D_TRACK);
         }
-        if (v < 0) {
+        if (bar.negative) {
             dmm_bar_label(label, sizeof(label), "-", fs, decimals, unit);
             gfx_text(DMM_IN_X, LABEL_Y, &font_small, label, D_MUTED, card_color);
             gfx_text_right(DMM_IN_X + DMM_IN_W, LABEL_Y, &font_small, "0", D_MUTED, card_color);
@@ -3883,47 +3904,12 @@ static void dmm_draw_bar(const char *value, const char *unit, uint16_t card_colo
     }
 }
 
-static void dmm_draw_reading_card(void) {
-    enum { VALUE_Y = DMM_CARD_Y + 27 };
-    uint8_t warning = dmm_voltage_warning_level();
+static void dmm_draw_reading_value(const char *value, const char *unit, uint8_t warning, uint8_t closed) {
+    enum { VALUE_Y = DMM_VALUE_Y };
     uint16_t card = D_CARD;
-    const char *value = dmm_display_value();
-    const char *unit = dmm_unit_pretty(dmm_display_unit());
-    char signed_value[12];
-    uint8_t closed = (uint8_t)(ui.dmm_mode == DMM_MODE_DIODE && !dmm_hold_active && dmm_diode_continuity_active());
     uint16_t value_color = closed ? D_GREEN : dmm_value_color(warning);
     uint16_t unit_color = (warning || closed) ? value_color : D_ACCENT;
-    uint16_t bar_color = warning >= 2u ? D_RED : (warning ? D_AMBER : D_ACCENT);
     int16_t x;
-
-    gfx_round_rect(DMM_X, DMM_CARD_Y, DMM_W, DMM_CARD_H, 14, card, D_BG);
-    dmm_draw_card_header(card, D_SUB, warning);
-
-    // A relative reading is a difference: show its sign either way.
-    if (dmm_rel_active && dmm_text_is_number(value) && value[0] != '-') {
-        signed_value[0] = '+';
-        signed_value[1] = 0;
-        ui_text_append(signed_value, value, sizeof(signed_value));
-        value = signed_value;
-    }
-    // ...and with the meter's own precision, not the four decimals of the
-    // fixed-point difference.
-    if (dmm_rel_active && dmm_text_is_number(value)) {
-        uint8_t keep = dmm_text_decimals(dmm_rel_ref_value);
-        uint8_t has = dmm_text_decimals(value);
-        if (value != signed_value) {
-            ui_text_copy(signed_value, value, sizeof(signed_value));
-            value = signed_value;
-        }
-        if (has > keep) {
-            uint8_t len = 0;
-            while (signed_value[len]) {
-                ++len;
-            }
-            len = (uint8_t)(len - (has - keep) - (keep ? 0u : 1u));
-            signed_value[len] = 0;
-        }
-    }
 
     if (!value[0] || ui_text_equal(value, "-----")) {
         // Waiting for the first reading.
@@ -3950,32 +3936,87 @@ static void dmm_draw_reading_card(void) {
         }
     }
 
-    // A temperature has no meaningful "fraction of range".
-    if (!dmm_is_temperature(ui.dmm_mode)) {
-        dmm_draw_bar(value, unit, card, bar_color);
+}
+
+typedef struct {
+    const char *title;
+    dmm_bar_readout_t bar;
+    char value[12], unit[6], stats[3][12];
+    uint8_t mode, flags, warning, closed, live;
+} dmm_readout_t;
+
+enum {
+    DMM_DRAW_HEADER = 1u,
+    DMM_DRAW_VALUE = 2u,
+    DMM_DRAW_BAR = 4u,
+    DMM_DRAW_CARD = 7u,
+    DMM_DRAW_STAT = 8u,
+};
+
+static dmm_readout_t dmm_readouts[2];
+static uint8_t dmm_painted_slot, dmm_painted_valid, dmm_damage;
+
+static void dmm_make_readout(dmm_readout_t *out) {
+    out->mode = ui.dmm_mode;
+    if (out->mode == DMM_MODE_LIVE) {
+        out->live = dmm_live_wire_detected();
+        return;
+    }
+    const char *value = dmm_display_value();
+    const char *unit = dmm_display_unit();
+    uint8_t valid = dmm_stats.valid && dmm_stats.mode == ui.dmm_mode &&
+                    ui_text_equal(dmm_stats.unit, unit) && dmm_text_is_number(value);
+    uint8_t shown = dmm_text_decimals(value);
+
+    out->title = dmm_card_title();
+    out->flags = dmm_hold_active | (dmm_rel_active << 1);
+    out->warning = dmm_voltage_warning_level();
+    out->closed = (uint8_t)(ui.dmm_mode == DMM_MODE_DIODE && !dmm_hold_active && dmm_diode_continuity_active());
+    ui_text_copy(out->unit, dmm_unit_pretty(unit), sizeof(out->unit));
+
+    // REL shows the sign of the difference and the precision of its reference.
+    uint8_t relative_number = dmm_rel_active && dmm_text_is_number(value);
+    uint8_t sign = relative_number && value[0] != '-';
+    if (sign) out->value[0] = '+';
+    ui_text_copy(out->value + sign, value, sizeof(out->value) - sign);
+    if (relative_number) {
+        uint8_t keep = dmm_text_decimals(dmm_rel_ref_value);
+        uint8_t has = dmm_text_decimals(out->value);
+        if (has > keep) {
+            out->value[scope_text_len(out->value) - (has - keep) - (keep == 0u)] = 0;
+        }
+    }
+    out->bar = dmm_is_temperature(ui.dmm_mode) ? (dmm_bar_readout_t){0} : dmm_bar_readout(out->value);
+
+    for (uint8_t i = 0; i < 3u; ++i) {
+        if (valid) {
+            int32_t v = i == 0u ? dmm_stats.run.min : (i == 1u ? dmm_running_mean(&dmm_stats.run) : dmm_stats.run.max);
+            dmm_format_fixed(v, dmm_stats.decimals, shown, 0, out->stats[i]);
+        } else {
+            ui_text_copy(out->stats[i], "--", sizeof(out->stats[i]));
+        }
     }
 }
 
-static void dmm_draw_stats(void) {
-    static const char *const labels[3] = {"MIN", "AVG", "MAX"};
-    const char *value = dmm_display_value();
-    uint8_t valid = dmm_stats.valid && dmm_stats.mode == ui.dmm_mode &&
-                    ui_text_equal(dmm_stats.unit, dmm_display_unit()) && dmm_text_is_number(value);
-    uint8_t shown = dmm_text_decimals(value);
-
-    for (uint8_t i = 0; i < 3u; ++i) {
-        uint16_t x = (uint16_t)(DMM_X + i * 103u);
-        char text[12];
-        gfx_round_rect(x, DMM_STATS_Y, 98, DMM_STATS_H, 10, D_CARD, D_BG);
-        gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 4, &font_small, labels[i], D_MUTED, D_CARD);
-        if (valid) {
-            int32_t v = i == 0u ? dmm_stats.run.min : (i == 1u ? dmm_running_mean(&dmm_stats.run) : dmm_stats.run.max);
-            dmm_format_fixed(v, dmm_stats.decimals, shown, 0, text);
-            gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, text, D_TEXT, D_CARD);
-        } else {
-            gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, "--", D_MUTED, D_CARD);
-        }
+static void dmm_draw_reading_card(const dmm_readout_t *readout, uint8_t parts) {
+    gfx_round_rect(DMM_X, DMM_CARD_Y, DMM_W, DMM_CARD_H, 14, D_CARD, D_BG);
+    if (parts & DMM_DRAW_HEADER) dmm_draw_card_header(readout->title, D_CARD, readout->warning, readout->closed);
+    if (parts & DMM_DRAW_VALUE) {
+        dmm_draw_reading_value(readout->value, readout->unit, readout->warning, readout->closed);
     }
+    if ((parts & DMM_DRAW_BAR) && !dmm_is_temperature(readout->mode)) {
+        uint16_t bar_color = readout->warning >= 2u ? D_RED : (readout->warning ? D_AMBER : D_ACCENT);
+        dmm_draw_bar(readout->bar, readout->unit, D_CARD, bar_color);
+    }
+}
+
+static void dmm_draw_stat(uint8_t i, const char *value) {
+    static const char *const labels[3] = {"MIN", "AVG", "MAX"};
+    uint16_t x = (uint16_t)(DMM_X + i * DMM_STAT_STEP);
+    gfx_round_rect(x, DMM_STATS_Y, DMM_STAT_WIDTH, DMM_STATS_H, 10, D_CARD, D_BG);
+    gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 4, &font_small, labels[i], D_MUTED, D_CARD);
+    gfx_text((int16_t)(x + 9u), DMM_STATS_Y + 16, &font_medium, value,
+             ui_text_equal(value, "--") ? D_MUTED : D_TEXT, D_CARD);
 }
 
 // Live wire: one tall card. Detected turns it red; the idle card says how
@@ -3998,16 +4039,16 @@ static void dmm_draw_live_card(uint8_t detected) {
     }
 }
 
-static void draw_dmm_immersive_panel(void) {
+static void draw_dmm_immersive_panel(const dmm_readout_t *readout) {
     lcd_rect(0, DMM_STATUS_H, LCD_WIDTH, DMM_KEYS_Y - DMM_STATUS_H - 2u, D_BG);
 
     if (ui.dmm_mode == DMM_MODE_LIVE) {
-        dmm_draw_live_card(dmm_live_wire_detected());
+        dmm_draw_live_card(readout->live);
         return;
     }
 
-    dmm_draw_reading_card();
-    dmm_draw_stats();
+    dmm_draw_reading_card(readout, DMM_DRAW_CARD);
+    for (uint8_t i = 0; i < 3u; ++i) dmm_draw_stat(i, readout->stats[i]);
 }
 
 static void dmm_draw_softkey_label(uint8_t mode, int16_t x, uint16_t fg, uint16_t fill) {
@@ -4095,15 +4136,11 @@ static void draw_dmm_softkeys(void) {
     }
 }
 
-static void draw_dmm(void) {
+static void draw_dmm(const dmm_readout_t *readout) {
     lcd_rect(0, 0, LCD_WIDTH, LCD_HEIGHT, D_BG);
     dmm_draw_status_bar();
-    draw_dmm_immersive_panel();
+    draw_dmm_immersive_panel(readout);
     draw_dmm_softkeys();
-}
-
-static void draw_dmm_immersive(void) {
-    draw_dmm();
 }
 
 static int16_t scope_sine(uint16_t phase) {
@@ -4275,97 +4312,108 @@ static void scope_measure_history_store(uint8_t min0,
     }
 }
 
+typedef struct {
+    uint32_t sum, squares;
+    uint8_t min, max;
+#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
+    uint16_t min_pos, max_pos;
+#endif
+} scope_raw_stats_t;
+
+static inline void scope_accumulate_raw(scope_raw_stats_t *s, uint8_t raw, uint16_t i) {
+    if (raw < s->min) {
+        s->min = raw;
+#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
+        s->min_pos = i;
+#endif
+    }
+    if (raw > s->max) {
+        s->max = raw;
+#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
+        s->max_pos = i;
+#endif
+    }
+    (void)i;
+    int32_t delta = (int32_t)raw - 128;
+    s->sum += raw;
+    s->squares += (uint32_t)(delta * delta);
+}
+
+static float scope_measure_window_frequency(uint8_t ch) {
+    if (scope_freq_window.roll) {
+        if (scope_freq_window.roll_seq != scope_slow_roll_seq) return 0;
+        return scope_estimate_freq_hz(scope_slow_roll_raw[ch], scope_freq_window.count, 1,
+                                      scope_min_raw[ch], scope_max_raw[ch]);
+    }
+    return scope_estimate_freq_hz_window(ch, scope_freq_window.start, scope_freq_window.start + scope_freq_window.count,
+                                         scope_min_raw[ch], scope_max_raw[ch]);
+}
+
+static void scope_collect_stats(uint16_t start, uint16_t count, uint8_t roll) {
+    scope_raw_stats_t stats[2] = {{.min = 255}, {.min = 255}};
+    uint8_t stride = roll ? 1u : 2u;
+    const uint8_t *ch0 = roll ? scope_slow_roll_raw[0] : scope_samples + 2u * start;
+    const uint8_t *ch1 = roll ? scope_slow_roll_raw[1] : scope_samples + 2u * start + 1u;
+    uint8_t channels = count ? (scope_ch_enabled[0] | (scope_ch_enabled[1] << 1)) : 0;
+#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
+    stats[0].min_pos = stats[0].max_pos = stats[1].min_pos = stats[1].max_pos = start;
+#endif
+    if (channels == 3u) {
+        for (uint16_t i = 0; i < count; ++i) {
+            scope_accumulate_raw(&stats[0], ch0[i * stride], start + i);
+            scope_accumulate_raw(&stats[1], ch1[i * stride], start + i);
+        }
+    } else if (channels) {
+        scope_raw_stats_t *s = &stats[channels == 2u];
+        const uint8_t *raw = channels == 2u ? ch1 : ch0;
+        for (uint16_t i = 0; i < count; ++i) {
+            scope_accumulate_raw(s, raw[i * stride], start + i);
+        }
+    }
+
+    scope_freq_window.start = start;
+    scope_freq_window.count = count;
+    scope_freq_window.roll = roll;
+    scope_freq_window.roll_seq = scope_slow_roll_seq;
+    scope_freq_window.known = 0;
+    uint8_t stream = scope_stream_active && usb_cdc_is_configured();
+    uint16_t rms[2] = {0};
+    int32_t mean[2] = {0};
+    float freq[2] = {0};
+    for (uint8_t ch = 0; ch < 2u; ++ch) {
+        if (!(channels & (1u << ch))) {
+            scope_min_raw[ch] = scope_max_raw[ch] = scope_avg_raw[ch] = 128;
+            scope_sq_sum_raw[ch] = 0;
+            continue;
+        }
+        const scope_raw_stats_t *s = &stats[ch];
+        scope_min_raw[ch] = s->min;
+        scope_max_raw[ch] = s->max;
+        scope_avg_raw[ch] = (uint8_t)(s->sum / count);
+        scope_sq_sum_raw[ch] = s->squares;
+        rms[ch] = (uint16_t)scope_isqrt_u32((s->squares + count / 2u) / count);
+        mean[ch] = scope_sample_mean_mv(ch, s->sum, count);
+        if (stream || (scope_measure_visible && scope_measure_enabled_for(ch, SCOPE_MEASURE_FREQ))) {
+            freq[ch] = scope_measure_window_frequency(ch);
+            scope_freq_window.known |= 1u << ch;
+        }
+    }
+#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
+    if (!roll) {
+        ch2_min_pos = stats[1].min_pos;
+        ch2_max_pos = stats[1].max_pos;
+        ch2_raw_timebase = scope_ch_enabled[1] ? scope_safe_timebase() : UINT8_MAX;
+    }
+#endif
+    scope_measure_history_store(scope_min_raw[0], scope_max_raw[0], rms[0], scope_min_raw[1], scope_max_raw[1], rms[1],
+                                freq[0], freq[1], mean[0], mean[1]);
+}
+
 static void scope_compute_stats(void) {
-    uint32_t sum0 = 0;
-    uint32_t sum1 = 0;
-    uint32_t sq0 = 0;
-    uint32_t sq1 = 0;
-    uint8_t min0 = 255;
-    uint8_t min1 = 255;
-    uint8_t max0 = 0;
-    uint8_t max1 = 0;
-    uint16_t start = scope_safe_timebase() < 21u ? SCOPE_CAPTURE_GUARD : 0u;
-    uint16_t end = scope_safe_timebase() < 21u ? SCOPE_CAPTURE_VALID_END : SCOPE_VISIBLE_SAMPLE_COUNT;
-    uint16_t count = 0;
-
-    if (end > SCOPE_SAMPLE_COUNT) {
-        end = SCOPE_SAMPLE_COUNT;
-    }
-    if (start >= end) {
-        start = 0;
-        end = SCOPE_SAMPLE_COUNT;
-    }
-    count = (uint16_t)(end - start);
-
-#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
-    uint16_t min_pos = start, max_pos = start;
-#endif
-    for (uint16_t i = start; i < end; ++i) {
-        uint8_t s0 = scope_samples[(uint16_t)(i * 2u)];
-        uint8_t s1 = scope_samples[(uint16_t)(i * 2u + 1u)];
-
-        if (s0 < min0) {
-            min0 = s0;
-        }
-        if (s0 > max0) {
-            max0 = s0;
-        }
-        if (s1 < min1) {
-            min1 = s1;
-#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
-            min_pos = i;
-#endif
-        }
-        if (s1 > max1) {
-            max1 = s1;
-#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
-            max_pos = i;
-#endif
-        }
-        sum0 += s0;
-        sum1 += s1;
-        int16_t d0 = (int16_t)s0 - 128;
-        int16_t d1 = (int16_t)s1 - 128;
-        sq0 += (uint32_t)(d0 * d0);
-        sq1 += (uint32_t)(d1 * d1);
-    }
-
-    if (!scope_ch_enabled[0]) {
-        min0 = 128;
-        max0 = 128;
-        sum0 = (uint32_t)count * 128u;
-        sq0 = 0;
-    }
-    if (!scope_ch_enabled[1]) {
-        min1 = 128;
-        max1 = 128;
-        sum1 = (uint32_t)count * 128u;
-        sq1 = 0;
-    }
-
-    scope_min_raw[0] = min0;
-    scope_min_raw[1] = min1;
-#if HW_TARGET_HW40 && HW4_CH2_RAW_USB
-    ch2_min_pos = min_pos;
-    ch2_max_pos = max_pos;
-    ch2_raw_timebase = scope_ch_enabled[1] ? scope_safe_timebase() : UINT8_MAX;
-#endif
-    scope_max_raw[0] = max0;
-    scope_max_raw[1] = max1;
-    scope_avg_raw[0] = (uint8_t)(sum0 / count);
-    scope_avg_raw[1] = (uint8_t)(sum1 / count);
-    scope_sq_sum_raw[0] = sq0;
-    scope_sq_sum_raw[1] = sq1;
-    scope_measure_history_store(min0,
-                                max0,
-                                (uint16_t)scope_isqrt_u32((sq0 + count / 2u) / count),
-                                min1,
-                                max1,
-                                (uint16_t)scope_isqrt_u32((sq1 + count / 2u) / count),
-                                scope_ch_enabled[0] ? scope_estimate_freq_hz_window(0, start, end, min0, max0) : 0,
-                                scope_ch_enabled[1] ? scope_estimate_freq_hz_window(1, start, end, min1, max1) : 0,
-                                scope_sample_mean_mv(0, sum0, count),
-                                scope_sample_mean_mv(1, sum1, count));
+    uint8_t timebase = scope_safe_timebase();
+    uint16_t start = timebase < 21u ? SCOPE_CAPTURE_GUARD : 0u;
+    uint16_t end = timebase < 21u ? SCOPE_CAPTURE_VALID_END : SCOPE_VISIBLE_SAMPLE_COUNT;
+    scope_collect_stats(start, end - start, 0);
 }
 
 static uint16_t scope_slow_roll_interval_ms(void) {
@@ -4392,71 +4440,7 @@ static uint16_t scope_frame_interval_ms(void) {
 }
 
 static void scope_slow_roll_update_stats(void) {
-    uint32_t sum0 = 0;
-    uint32_t sum1 = 0;
-    uint32_t sq0 = 0;
-    uint32_t sq1 = 0;
-    uint8_t min0 = 255;
-    uint8_t min1 = 255;
-    uint8_t max0 = 0;
-    uint8_t max1 = 0;
-    uint16_t count = scope_slow_roll_count ? scope_slow_roll_count : 1u;
-
-    for (uint16_t i = 0; i < count; ++i) {
-        uint8_t s0 = scope_slow_roll_raw_at(0, i);
-        uint8_t s1 = scope_slow_roll_raw_at(1, i);
-        int16_t d0 = (int16_t)s0 - 128;
-        int16_t d1 = (int16_t)s1 - 128;
-
-        if (s0 < min0) {
-            min0 = s0;
-        }
-        if (s0 > max0) {
-            max0 = s0;
-        }
-        if (s1 < min1) {
-            min1 = s1;
-        }
-        if (s1 > max1) {
-            max1 = s1;
-        }
-        sum0 += s0;
-        sum1 += s1;
-        sq0 += (uint32_t)(d0 * d0);
-        sq1 += (uint32_t)(d1 * d1);
-    }
-
-    if (!scope_ch_enabled[0]) {
-        min0 = 128;
-        max0 = 128;
-        sum0 = (uint32_t)count * 128u;
-        sq0 = 0;
-    }
-    if (!scope_ch_enabled[1]) {
-        min1 = 128;
-        max1 = 128;
-        sum1 = (uint32_t)count * 128u;
-        sq1 = 0;
-    }
-
-    scope_min_raw[0] = min0;
-    scope_min_raw[1] = min1;
-    scope_max_raw[0] = max0;
-    scope_max_raw[1] = max1;
-    scope_avg_raw[0] = (uint8_t)(sum0 / count);
-    scope_avg_raw[1] = (uint8_t)(sum1 / count);
-    scope_sq_sum_raw[0] = sq0;
-    scope_sq_sum_raw[1] = sq1;
-    scope_measure_history_store(min0,
-                                max0,
-                                (uint16_t)scope_isqrt_u32((sq0 + count / 2u) / count),
-                                min1,
-                                max1,
-                                (uint16_t)scope_isqrt_u32((sq1 + count / 2u) / count),
-                                scope_ch_enabled[0] ? scope_estimate_freq_hz(scope_slow_roll_raw[0],count,1,min0,max0) : 0,
-                                scope_ch_enabled[1] ? scope_estimate_freq_hz(scope_slow_roll_raw[1],count,1,min1,max1) : 0,
-                                scope_sample_mean_mv(0, sum0, count),
-                                scope_sample_mean_mv(1, sum1, count));
+    scope_collect_stats(0, scope_slow_roll_count, 1);
 }
 
 static uint8_t scope_trigger_crossed(uint8_t prev, uint8_t cur) {
@@ -4921,10 +4905,6 @@ static uint8_t scope_plot_raw(scope_plot_window_t w, uint16_t x, uint8_t ch, uin
     return (uint8_t)((a * (width - fraction) + b * fraction + width / 2u) / width);
 }
 
-static uint8_t scope_display_sample_raw(uint16_t x, uint8_t ch, uint16_t width) {
-    return scope_plot_raw(scope_plot_window(), x, ch, width, 0);
-}
-
 static int16_t scope_sample_y(scope_plot_window_t w, uint16_t x,
                               uint8_t ch2,
                               int16_t center,
@@ -5368,12 +5348,20 @@ static float scope_filtered_freq_hz(uint8_t idx) {
     if (idx >= 2u) {
         idx = 0;
     }
+    if (!scope_ch_enabled[idx]) return 0;
     if (!scope_measure_hist_ready) {
         if (scope_slow_roll_active()) return 0;
         uint16_t guard = scope_yt_capture_guard();
         return scope_estimate_freq_hz_window(idx, guard, SCOPE_SAMPLE_COUNT - guard, scope_min_raw[idx], scope_max_raw[idx]);
     }
-    float latest = scope_measure_freq_hist[idx][scope_measure_current_slot()];
+    uint8_t slot = scope_measure_current_slot();
+    if (!(scope_freq_window.known & (1u << idx))) {
+        // An on-demand query or newly enabled readout gets the current frame
+        // immediately. Subsequent selected frames fill the filter history.
+        scope_measure_freq_hist[idx][slot] = scope_measure_window_frequency(idx);
+        scope_freq_window.known |= 1u << idx;
+    }
+    float latest = scope_measure_freq_hist[idx][slot];
     if (latest == 0 || scope_slow_roll_active()) return latest;
     for (uint8_t i = 0; i < SCOPE_MEASURE_WINDOW; ++i) {
         float f = scope_measure_freq_hist[idx][i];
@@ -7698,7 +7686,7 @@ static void ui_draw_mode_screen(void) {
     } else if (ui.mode == UI_MODE_GEN) {
         draw_generator_immersive();
     } else {
-        draw_dmm_immersive();
+        draw_dmm(&dmm_readouts[dmm_painted_slot]);
     }
 }
 
@@ -7719,8 +7707,62 @@ static void ui_draw_local_change_scene(void) {
         return;
     }
 
-    draw_dmm_immersive_panel();
+    draw_dmm_immersive_panel(&dmm_readouts[dmm_painted_slot]);
     draw_dmm_softkeys();
+}
+
+static uint8_t dmm_prepare_render(ui_render_job_t job) {
+    dmm_damage = 0;
+    if (ui.mode != UI_MODE_DMM || ui.overlay != UI_OVERLAY_NONE) {
+        dmm_painted_valid = 0;
+        return 1;
+    }
+    if (job == UI_RENDER_BATTERY) return 1; // Only the status bar changes.
+
+    uint8_t slot = dmm_painted_slot ^ 1u;
+    dmm_readout_t *next = &dmm_readouts[slot];
+    const dmm_readout_t *prev = &dmm_readouts[dmm_painted_slot];
+    dmm_make_readout(next);
+    if (job == UI_RENDER_DMM_READING && dmm_painted_valid && next->mode == prev->mode) {
+        if (next->mode == DMM_MODE_LIVE) {
+            if (next->live == prev->live) return 0;
+        } else if (next->flags == prev->flags) {
+            uint8_t warning = next->warning != prev->warning;
+            uint8_t continuity = next->closed != prev->closed;
+            uint8_t unit = !ui_text_equal(next->unit, prev->unit);
+            if (warning || continuity || !ui_text_equal(next->title, prev->title)) dmm_damage |= DMM_DRAW_HEADER;
+            if (warning || continuity || unit || !ui_text_equal(next->value, prev->value)) dmm_damage |= DMM_DRAW_VALUE;
+            if (!dmm_is_temperature(next->mode) &&
+                (warning || unit || next->bar.scale != prev->bar.scale ||
+                 next->bar.length != prev->bar.length || next->bar.negative != prev->bar.negative)) {
+                dmm_damage |= DMM_DRAW_BAR;
+            }
+            for (uint8_t i = 0; i < 3u; ++i) {
+                if (ui_text_equal(next->stats[i], prev->stats[i])) continue;
+                if (gfx_text_width(&font_medium, next->stats[i]) >= DMM_STAT_WIDTH - 9u ||
+                    gfx_text_width(&font_medium, prev->stats[i]) >= DMM_STAT_WIDTH - 9u) {
+                    dmm_damage = 0; // A long number can extend past its card.
+                    dmm_painted_slot = slot;
+                    return 1;
+                }
+                dmm_damage |= DMM_DRAW_STAT << i;
+            }
+            if (!dmm_damage) return 0;
+        }
+    }
+    dmm_painted_slot = slot;
+    dmm_painted_valid = 1;
+    return 1;
+}
+
+static void dmm_redraw_card(void *ctx) {
+    lcd_rect(0, DMM_CARD_Y, LCD_WIDTH, DMM_CARD_H, D_BG);
+    dmm_draw_reading_card(&dmm_readouts[dmm_painted_slot], *(const uint8_t *)ctx);
+}
+
+static void dmm_redraw_stat(void *ctx) {
+    uint8_t i = *(const uint8_t *)ctx;
+    dmm_draw_stat(i, dmm_readouts[dmm_painted_slot].stats[i]);
 }
 
 static void ui_draw_dmm_reading_scene(void) {
@@ -7729,7 +7771,23 @@ static void ui_draw_dmm_reading_scene(void) {
         return;
     }
 
-    draw_dmm_immersive_panel();
+    if (!dmm_damage) {
+        draw_dmm_immersive_panel(&dmm_readouts[dmm_painted_slot]);
+        return;
+    }
+
+    // Each band is clipped to its own rows so rounded corners and old text
+    // are restored without sending any of the unchanged pixels elsewhere.
+    static const uint8_t y[] = {DMM_CARD_Y, DMM_VALUE_Y, DMM_BAR_Y - 3u, DMM_CARD_Y + DMM_CARD_H};
+    for (uint8_t i = 0; i < 3u; ++i) {
+        uint8_t part = DMM_DRAW_HEADER << i;
+        if (dmm_damage & part) lcd_region(0, y[i], LCD_WIDTH - 1u, y[i + 1u] - 1u, dmm_redraw_card, &part);
+        if (dmm_damage & (DMM_DRAW_STAT << i)) {
+            uint16_t x = DMM_X + i * DMM_STAT_STEP;
+            lcd_region(x, DMM_STATS_Y, x + DMM_STAT_WIDTH - 1u, DMM_STATS_Y + DMM_STATS_H - 1u,
+                       dmm_redraw_stat, &i);
+        }
+    }
 }
 
 static void ui_draw_battery_status_scene(void) {
@@ -7839,6 +7897,7 @@ static uint8_t scope_can_reuse_scene(void) {
 }
 
 static void ui_render_job(ui_render_job_t job) {
+    if (!dmm_prepare_render(job)) return;
     uint32_t start = load_counter_read();
     current_render_job = job;
     if (ui.mode == UI_MODE_SCOPE && ui.overlay == UI_OVERLAY_NONE && job != UI_RENDER_BATTERY)
@@ -10900,7 +10959,7 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
             ui_render_local_change();
         } else if (ui.mode == UI_MODE_DMM) {
             dmm_reset_statistics();
-            ui_render_local_change();
+            ui_render_dmm_reading();
         }
         return;
     }
@@ -11180,16 +11239,27 @@ void ui_scope_bench_raw(uint8_t ch) {
 #endif
 
 static void scope_stream_telemetry(uint32_t elapsed_ms) {
-    static uint32_t scope_stream_acc_ms = 0;
-    if (!usb_cdc_is_configured() || ui.mode != UI_MODE_SCOPE) {
+    enum { STREAM_INTERVAL_MS = 66, STREAM_INACTIVE_MS = 250 };
+    static uint16_t scope_stream_acc_ms;
+    if (ui.mode != UI_MODE_SCOPE || !usb_cdc_is_configured()) {
         scope_stream_acc_ms = 0;
+        scope_stream_active = 0;
         return;
     }
 
-    scope_stream_acc_ms += elapsed_ms;
-    if (scope_stream_acc_ms < 66u) {
+    scope_stream_acc_ms += elapsed_ms < STREAM_INACTIVE_MS ? elapsed_ms : STREAM_INACTIVE_MS;
+    if (scope_stream_acc_ms < STREAM_INTERVAL_MS) {
         return;
     }
+    usb_cdc_stream_t stream = usb_cdc_stream_state();
+    if (stream == USB_CDC_STREAM_BLOCKED) {
+        if (scope_stream_acc_ms >= STREAM_INACTIVE_MS) {
+            scope_stream_acc_ms = STREAM_INACTIVE_MS;
+            scope_stream_active = 0;
+        }
+        return;
+    }
+    scope_stream_active = stream == USB_CDC_STREAM_READY;
     scope_stream_acc_ms = 0;
 
     // 1. Meta packet: $SCOPE,<tb>,<v1>,<v2>,<f1>,<vpp1>,<f2>,<vpp2>,<run>,<ch1_en>,<ch2_en>\r\n
@@ -11261,7 +11331,7 @@ static void scope_stream_telemetry(uint32_t elapsed_ms) {
     mpos += scope_append_ch2_raw(meta + mpos);
 #endif
     usb_cdc_send_bytes((const uint8_t *)meta, mpos);
-    if (!scope_frame_valid) return;
+    if (!scope_stream_active || !scope_frame_valid) return;
 
     // 2. Waveforms
     static const char hex_digits[] = "0123456789ABCDEF";
@@ -11273,6 +11343,10 @@ static void scope_stream_telemetry(uint32_t elapsed_ms) {
     // 15 frames/s -- about a third of what USB CDC carries.
     enum { SCOPE_STREAM_POINTS = SCOPE_VISIBLE_SAMPLE_COUNT };
     static char wave_buf[8 + SCOPE_STREAM_POINTS * 2 + 3];
+    uint8_t slow_roll = scope_slow_roll_active();
+    uint16_t r_count = scope_slow_roll_count;
+    scope_plot_window_t window;
+    if (!slow_roll) window = scope_plot_window();
 
     for (uint8_t ch = 0; ch < 2u; ++ch) {
         if (!scope_ch_enabled[ch]) continue;
@@ -11287,16 +11361,13 @@ static void scope_stream_telemetry(uint32_t elapsed_ms) {
         wave_buf[wpos++] = (char)('1' + ch);
         wave_buf[wpos++] = ',';
 
-        uint8_t slow_roll = scope_slow_roll_active();
-        uint16_t r_count = scope_slow_roll_count;
-
         for (uint16_t i = 0; i < SCOPE_STREAM_POINTS; ++i) {
             uint8_t sample;
             if (slow_roll) {
                 uint16_t roll_idx = (r_count > 1u) ? (uint16_t)((uint32_t)i * (r_count - 1u) / (SCOPE_STREAM_POINTS - 1u)) : 0;
                 sample = scope_slow_roll_raw_at(ch, roll_idx);
             } else {
-                sample = scope_display_sample_raw(i, ch, SCOPE_STREAM_POINTS - 1u);
+                sample = scope_plot_raw(window, i, ch, SCOPE_STREAM_POINTS - 1u, 0);
             }
             wave_buf[wpos++] = hex_digits[(sample >> 4) & 0x0F];
             wave_buf[wpos++] = hex_digits[sample & 0x0F];
@@ -11537,9 +11608,7 @@ void ui_tick(uint32_t elapsed_ms) {
         scope_auto_sweep = SWEEP_IDLE;
     }
 
-        if (ui.mode == UI_MODE_SCOPE) {
-        scope_stream_telemetry(elapsed_ms);
-    }
+    scope_stream_telemetry(elapsed_ms);
 
     if (!ui.chrome_visible) {
         return;

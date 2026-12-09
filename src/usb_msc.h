@@ -42,3 +42,9 @@ void USB_LP_CAN1_RX0_IRQHandler(void);
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len);
 void usb_cdc_send_dmm(const char *mode, const char *val, const char *unit, uint8_t valid);
 uint8_t usb_cdc_is_configured(void);
+typedef enum {
+    USB_CDC_STREAM_BLOCKED,
+    USB_CDC_STREAM_PROBE, // A short line can establish whether the host reads CDC.
+    USB_CDC_STREAM_READY,
+} usb_cdc_stream_t;
+usb_cdc_stream_t usb_cdc_stream_state(void);

@@ -62,7 +62,8 @@ static void render(ui_render_job_t job) {
     current_render_job = job;
     full_scene_clear = 0;
     memcpy(previous_frame, frame_buffer, sizeof(previous_frame));
-    lcd_render(ui_render_dispatch, 0);
+    if (dmm_prepare_render(job)) lcd_render(ui_render_dispatch, 0);
+    else dirty_reset();
 
     for (uint16_t y = 0; y < LCD_HEIGHT; ++y) {
         for (uint16_t x = 0; x < LCD_WIDTH; ++x) {
@@ -115,6 +116,65 @@ static void test_low_current_bar(void) {
     render(UI_RENDER_FULL);
     assert(frame_buffer[y * LCD_WIDTH + DMM_IN_X + 100u] == D_TRACK);
     assert(frame_buffer[y * LCD_WIDTH + DMM_IN_X + 200u] == D_ACCENT);
+}
+
+static void assert_dmm_matches_full(void) {
+    render(UI_RENDER_FULL);
+    assert(!memcmp(previous_frame, frame_buffer, sizeof(previous_frame)));
+}
+
+static void test_dmm_damage(void) {
+    low_current_reading("5000", 0);
+    dmm_stats_update();
+    dmm_running_add(&dmm_stats.run, 4000 * DMM_VALUE_SCALE);
+    dmm_running_add(&dmm_stats.run, 6000 * DMM_VALUE_SCALE);
+    render(UI_RENDER_FULL);
+    dmm_running_add(&dmm_stats.run, 5000 * DMM_VALUE_SCALE + 4);
+    render(UI_RENDER_DMM_READING);
+    assert(!dirty_count);
+    dmm_running_add(&dmm_stats.run, 5900 * DMM_VALUE_SCALE);
+    render(UI_RENDER_DMM_READING);
+    assert(dmm_damage == (DMM_DRAW_STAT << 1) && dirty_count == 1);
+    assert(dirty_rects[0].x0 == DMM_X + DMM_STAT_STEP && dirty_rects[0].y0 == DMM_STATS_Y);
+    assert_dmm_matches_full();
+
+    low_current_reading("5001", 0);
+    render(UI_RENDER_DMM_READING);
+    assert((dmm_damage & DMM_DRAW_CARD) == DMM_DRAW_VALUE);
+    assert_dmm_matches_full();
+    low_current_reading("1234", 2);
+    render(UI_RENDER_DMM_READING);
+    assert(dmm_damage & DMM_DRAW_BAR);
+    assert_dmm_matches_full();
+
+    dmm_wire_mode = ui.dmm_mode = DMM_MODE_DCV;
+    strcpy(dmm_unit, "V");
+    strcpy(dmm_value, "1.000");
+    assert(parse_fixed_units(dmm_value, &dmm_value_fixed));
+    dmm_toggle_hold();
+    assert(dmm_hold_active);
+    render(UI_RENDER_FULL);
+    strcpy(dmm_value, "2.000");
+    assert(parse_fixed_units(dmm_value, &dmm_value_fixed));
+    render(UI_RENDER_DMM_READING);
+    assert(!dirty_count);
+    strcpy(dmm_value, "65.00");
+    assert(parse_fixed_units(dmm_value, &dmm_value_fixed));
+    render(UI_RENDER_DMM_READING);
+    assert((dmm_damage & DMM_DRAW_CARD) == DMM_DRAW_CARD);
+    assert_dmm_matches_full();
+
+    ui.dmm_mode = DMM_MODE_LIVE;
+    dmm_live_wire_alert = 0;
+    render(UI_RENDER_FULL);
+    render(UI_RENDER_DMM_READING);
+    assert(!dirty_count);
+    dmm_live_wire_alert = 1;
+    render(UI_RENDER_DMM_READING);
+    assert(dirty_count > 0);
+    assert_dmm_matches_full();
+    dmm_live_wire_alert = 0;
+    dmm_toggle_hold();
 }
 
 static void test_bar_ratios(void) {
@@ -702,6 +762,7 @@ int main(void) {
     test_held_arrow_does_not_race_through_meter_modes();
     test_menu_back_to_same_tool_keeps_state();
     test_low_current_bar();
+    test_dmm_damage();
     test_bar_ratios();
     test_status_snapshot();
     test_fw_update_error_overlay_times_out();

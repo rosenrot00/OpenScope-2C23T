@@ -123,7 +123,9 @@ static void scope_shot(const char *name) {
 }
 
 static void shot(const char *name) {
-    draw_dmm();
+    dmm_readout_t readout;
+    dmm_make_readout(&readout);
+    draw_dmm(&readout);
     save(name);
 }
 

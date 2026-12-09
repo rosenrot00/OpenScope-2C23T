@@ -226,7 +226,7 @@ int main(void) {
     scope_samples[2u * (w.start + 1u)] = 200;
     assert(scope_plot_raw(w, 5, 0, w.count * 10u, 1) == 120);
     assert(scope_plot_raw(w, 10, 0, w.count * 10u, 1) == 200);
-    assert(scope_display_sample_raw(5, 0, 300) == 40);
+    assert(scope_plot_raw(w, 5, 0, 300, 0) == 40);
     scope_trigger_locked = 1;
     scope_trigger_offset = SCOPE_SAMPLE_COUNT - 1u;
     w = scope_plot_window();

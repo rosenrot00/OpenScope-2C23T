@@ -499,12 +499,14 @@ void scope_hw_arm(void) {
 
 #if HW_TARGET_HW40
 uint32_t scope_hw4_wait_ms(uint8_t ms) {
-    const uint32_t start = board_cycle_counter_read();
+    // TMR2 keeps running in shallow sleep. Its compare IRQ wakes us at
+    // least every millisecond, even if USB and the keys are idle.
     const uint32_t ticks = (clock_ahb_hz(RCC_CFGR, RCC_CFGR2, RCC_MISC3) / 1000u) * ms;
+    const uint32_t start = board_wall_cycles();
     uint32_t elapsed;
-    do {
-        elapsed = board_cycle_counter_read() - start;
-    } while (elapsed < ticks);
+    while ((elapsed = board_wall_cycles() - start) < ticks) {
+        board_idle_wait();
+    }
     return elapsed;
 }
 #endif

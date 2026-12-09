@@ -2290,6 +2290,7 @@ static uint8_t cdc_tx_buf[CDC_TX_BUF_SIZE];
 static volatile uint16_t cdc_tx_head;
 static volatile uint16_t cdc_tx_tail;
 static volatile uint8_t cdc_tx_busy;
+static volatile uint8_t cdc_tx_seen;
 static uint8_t cdc_rx_command[32];
 static volatile uint8_t cdc_rx_pending;
 
@@ -2681,8 +2682,23 @@ static void cdc_pump_tx(void) {
 }
 
 static void cdc_tx_complete(void) {
+    cdc_tx_seen = 1;
     cdc_tx_busy = 0;
     cdc_pump_tx();
+}
+
+usb_cdc_stream_t usb_cdc_stream_state(void) {
+    // Leave command replies alone, and do not build another frame behind a
+    // host that has not consumed the previous one. DTR is not required.
+    if (!usb_cdc_is_configured() || cdc_tx_busy || cdc_tx_head != cdc_tx_tail) {
+        return USB_CDC_STREAM_BLOCKED;
+    }
+    return cdc_tx_seen ? USB_CDC_STREAM_READY : USB_CDC_STREAM_PROBE;
+}
+
+static void cdc_reset_tx(void) {
+    cdc_tx_head = cdc_tx_tail = 0;
+    cdc_tx_busy = cdc_tx_seen = 0;
 }
 
 void usb_cdc_send_bytes(const uint8_t *data, uint16_t len) {
@@ -2809,7 +2825,7 @@ static void usb_handle_setup(const uint8_t *setup) {
         pma_set_rx(3, USB_EP3_RX, USB_EP3_SIZE);
         ep_set_tx_stat(3, USB_STAT_NAK);
         ep_set_rx_stat(3, USB_STAT_VALID);
-        cdc_tx_busy = 0;
+        cdc_reset_tx();
         cdc_rx_pending = 0;
         ep0_send_zlp();
         break;
@@ -2910,9 +2926,7 @@ static void usb_reset_core(void) {
     msc_unit_attention = 0;
     msc_set_sense(0, 0);
 
-    cdc_tx_head = 0;
-    cdc_tx_tail = 0;
-    cdc_tx_busy = 0;
+    cdc_reset_tx();
     cdc_rx_pending = 0;
 }
 

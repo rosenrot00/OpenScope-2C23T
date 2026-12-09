@@ -12,6 +12,23 @@ static uint32_t irq_save(void) {
     return previous;
 }
 static void irq_restore(uint32_t previous) { masked = previous; }
+#if HW_TARGET_HW40
+#include "../src/hw.h"
+static uint32_t test_cfg, test_misc1, test_misc3;
+#undef RCC_CFGR
+#undef RCC_CFGR2
+#undef RCC_MISC3
+#define RCC_CFGR test_cfg
+#define RCC_CFGR2 test_misc1
+#define RCC_MISC3 test_misc3
+static uint32_t test_cycles, wake_step;
+static unsigned wake_count;
+uint32_t board_wall_cycles(void) { return test_cycles; }
+void board_idle_wait(void) {
+    assert(!masked && ++wake_count < 64u);
+    test_cycles += wake_step;
+}
+#endif
 #include "../src/scope.c"
 
 static void test_snapshot(void) {
@@ -37,6 +54,16 @@ static void test_snapshot(void) {
 int main(void) {
     test_snapshot();
 #if HW_TARGET_HW40
+    // Early IRQs must not end the quiet window. TMR2's wall counter can wrap.
+    const uint8_t waits[] = {5, 10, 25};
+    wake_step = 4001u;
+    for (unsigned i = 0; i < sizeof(waits); ++i) {
+        uint32_t target = 8000u * waits[i];
+        test_cycles = UINT32_MAX - 32u;
+        wake_count = 0;
+        uint32_t elapsed = scope_hw4_wait_ms(waits[i]);
+        assert(elapsed >= target && elapsed < target + wake_step && wake_count > waits[i]);
+    }
     // Stock 2.1.0, configure_timebase_sampling (0x080092B8).
     for (unsigned tb = 0; tb < SCOPE_TIMEBASE_COUNT; ++tb) {
         uint32_t unit = scope_timebase_unit_ns[tb];
