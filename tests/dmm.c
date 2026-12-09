@@ -250,9 +250,11 @@ static void test_synthetic_readings(void) {
         assert(!dmm_diode_continuity_active() && !dmm_live_wire_active());
         assert(!dmm_baud_locked);
     }
-    setup(12);
-    dmm_apply_missing_uart_fallback();
-    assert(strcmp(dmm_live_display_value(), "0.0000") == 0);
+    for (uint8_t mode = DMM_MODE_AC_LO_CURR; mode <= DMM_MODE_DC_LO_CURR; ++mode) {
+        setup(mode);
+        dmm_apply_missing_uart_fallback();
+        assert(strcmp(dmm_live_display_value(), "0.000") == 0);
+    }
     setup(0);
     dmm_apply_missing_uart_fallback();
     assert(strcmp(dmm_live_display_value(), "AUTO") == 0);
@@ -790,6 +792,19 @@ static void test_ch1_resets_statistics(void) {
     dmm_toggle_hold();
     dmm_reset_statistics();
     assert(!dmm_stats.valid && dmm_stats.run.count == 0u);
+
+    setup(DMM_MODE_DC_LO_CURR);
+    dmm_apply_missing_uart_fallback();
+    assert(dmm_value_is_numeric() && !dmm_reading_is_real());
+    dmm_reset_statistics();
+    assert(!dmm_stats.valid && dmm_stats.run.count == 0u);
+
+    make_frame("0590", 2, 0, 1, 1, high);
+    assert(parse_frame(high) == DMM_FRAME_CHANGED);
+    dmm_stats_update();
+    assert(dmm_stats.valid && dmm_stats.run.count == 1u);
+    assert(dmm_stats.run.min == 5900 && dmm_stats.run.max == 5900);
+    assert(dmm_running_mean(&dmm_stats.run) == 5900);
 }
 
 static void test_low_current_keeps_meter_decimals(void) {
@@ -800,6 +815,12 @@ static void test_low_current_keeps_meter_decimals(void) {
     reading(DMM_MODE_DC_LO_CURR, "0590", 2, 0, 1, 1, "0.590", "MA");
     assert(strcmp(dmm_display_value(), "0.590") == 0);
     assert(strcmp(dmm_live_display_unit(), "mA") == 0);
+
+    reading(DMM_MODE_DC_LO_CURR, "0123", 5, 0, 1, 1, "-1.23", "MA");
+    assert(strcmp(dmm_display_value(), "-1.23") == 0);
+
+    reading(DMM_MODE_AC_LO_CURR, "0590", 8, 0, 1, 1, "59.0", "MA");
+    assert(strcmp(dmm_display_value(), "59.0") == 0);
 }
 
 int main(void) {

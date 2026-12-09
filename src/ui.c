@@ -3275,7 +3275,8 @@ static void dmm_stats_update(void) {
     if (ui.mode != UI_MODE_DMM || dmm_hold_active) {
         return;
     }
-    if (!dmm_has_reading() || !dmm_value_is_numeric()) {
+    // A mode-switch placeholder is not a measurement.
+    if (!dmm_reading_is_real() || !dmm_value_is_numeric()) {
         dmm_stats_reset();
         return;
     }
@@ -8600,8 +8601,7 @@ static uint8_t dmm_has_real_numeric_reading(void) {
     return dmm_reading_is_real() && dmm_has_reading() && dmm_value_is_numeric();
 }
 
-// HOLD leaves MIN/AVG/MAX alone: dmm_stats_update() pauses while held and
-// they carry on afterwards. Only a mode or REL change starts them afresh.
+// HOLD pauses MIN/AVG/MAX updates. CH1 can still clear them while held.
 static void dmm_toggle_hold(void) {
     if (dmm_hold_active) {
         dmm_hold_active = 0;

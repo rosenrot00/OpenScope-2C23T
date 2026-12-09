@@ -290,8 +290,6 @@ static void default_value_for_mode(uint8_t mode, char out[10]) {
         text_copy(out, "L1UE", 10);
     } else if (mode == 8u) {
         text_copy(out, "0000", 10);
-    } else if (mode == 12u) {
-        text_copy(out, "0.0000", 10);
     } else {
         text_copy(out, "0.000", 10);
     }
