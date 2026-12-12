@@ -487,6 +487,7 @@ static void test_bode_units(void) {
 static void test_scope_vertical_keys(void) {
     setup();
     ui.mode = UI_MODE_SCOPE;
+    scope_ch_enabled[0] = scope_ch_enabled[1] = 1;
     ui_math_menu_visible = 0;
     const uint32_t panel_up = KEY_DOWN;
     const uint32_t panel_down = KEY_UP;
@@ -563,6 +564,117 @@ static void test_scope_vertical_keys(void) {
         assert(ui.scope_trigger_level == SCOPE_TRIGGER_RAW_MAX);
     }
     scope_clear_menus();
+}
+
+static void test_scope_direct_vdiv_keys(void) {
+    setup();
+    ui.mode = UI_MODE_SCOPE;
+    ui.scope_display = SCOPE_DISPLAY_YT;
+    ui_math_menu_visible = 0;
+    scope_clear_menus();
+    scope_ch_enabled[0] = scope_ch_enabled[1] = 1;
+    scope_vdiv_ch[0] = scope_vdiv_ch[1] = 5;
+    ui.active_ch = 2;
+    int8_t pos[2] = {scope_ch_pos[0], scope_ch_pos[1]};
+
+    ui_handle_keys(KEY_DOWN); // Physical up.
+    assert(scope_vdiv_ch[0] == 5 && scope_vdiv_ch[1] == 6);
+    ui_dispatch_keys(KEY_DOWN, 0); // Logical down over USB.
+    ui_handle_keys(KEY_DOWN | KEY_REPEAT);
+    assert(scope_vdiv_ch[0] == 5 && scope_vdiv_ch[1] == 5);
+    assert(scope_ch_pos[0] == pos[0] && scope_ch_pos[1] == pos[1]);
+
+    ui_handle_keys(KEY_CH1);
+    ui_handle_keys(KEY_F4);
+    assert(ui.scope_channel_menu && ui.scope_param == SCOPE_PARAM_GAIN);
+    ui_handle_keys(KEY_DOWN);
+    assert(scope_vdiv_ch[0] == 6 && scope_vdiv_ch[1] == 5);
+    ui_handle_keys(KEY_CH1);
+    scope_ch_enabled[0] = 0; // The only enabled channel takes priority.
+    ui_handle_keys(KEY_DOWN);
+    assert(scope_vdiv_ch[0] == 6 && scope_vdiv_ch[1] == 6);
+
+    ui.running = 0;
+    scope_frame_valid = 1;
+    ui_handle_keys(KEY_DOWN);
+    assert(scope_vdiv_ch[1] == 6 && scope_frame_valid);
+    ui.running = 1;
+    ui.scope_display = SCOPE_DISPLAY_XY;
+    ui_handle_keys(KEY_DOWN);
+    assert(scope_vdiv_ch[1] == 6 && scope_frame_valid);
+    ui.scope_display = SCOPE_DISPLAY_YT;
+    scope_vdiv_ch[1] = SCOPE_VDIV_COUNT - 1u;
+    ui_handle_keys(KEY_DOWN);
+    assert(scope_vdiv_ch[1] == SCOPE_VDIV_COUNT - 1u && scope_frame_valid);
+    scope_ch_enabled[1] = 0;
+    ui_handle_keys(KEY_UP);
+    assert(scope_vdiv_ch[0] == 6 && scope_vdiv_ch[1] == SCOPE_VDIV_COUNT - 1u && scope_frame_valid);
+}
+
+static void test_move_disabled_channel(void) {
+    setup();
+    ui.mode = UI_MODE_SCOPE;
+    ui.scope_display = SCOPE_DISPLAY_YT;
+    scope_clear_menus();
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        uint32_t key = ch ? KEY_CH2 : KEY_CH1;
+        scope_ch_enabled[0] = scope_ch_enabled[1] = 1;
+        ui_handle_keys(key);
+        ui_handle_keys(KEY_DOWN);
+        ui_handle_keys(key);
+        assert(!scope_ch_enabled[ch] && !scope_any_menu_open());
+        ui_handle_keys(KEY_MOVE);
+        assert(ui.scope_move_mode && ui.active_ch == 2u - ch && !scope_ch_enabled[ch]);
+        ui_handle_keys(KEY_MOVE);
+    }
+    scope_ch_enabled[0] = scope_ch_enabled[1] = 0;
+    ui_handle_keys(KEY_MOVE);
+    assert(!scope_any_menu_open() && !scope_ch_enabled[0] && !scope_ch_enabled[1]);
+    scope_ch_enabled[0] = scope_ch_enabled[1] = 1;
+}
+
+static void test_hold_keys(void) {
+    for (unsigned single = 0; single < 2; ++single) {
+        setup();
+        ui.mode = UI_MODE_SCOPE;
+        ui.scope_display = SCOPE_DISPLAY_YT;
+        ui.scope_trigger_mode = single ? SCOPE_TRIGGER_SINGLE : SCOPE_TRIGGER_NORMAL;
+        scope_clear_menus();
+        ui.running = 0;
+        scope_frame_valid = scope_trigger_locked = 1;
+        scope_h_pos = scope_h_value_pos = 0;
+        scope_trigger_offset = 700;
+        scope_vdiv_ch[0] = 5;
+        uint16_t before = scope_visible_sample_count();
+        uint16_t edge = scope_capture_window_start() + scope_trigger_screen_sample_pos();
+        uint32_t period = scope_sample_period_ns();
+        uint16_t id = scope_frame_id;
+        ui_handle_keys(KEY_RIGHT);
+        assert(scope_frame_held() && scope_trigger_locked && scope_frame_id == id);
+        assert(scope_view_timebase() == 8 && scope_safe_timebase() == 7);
+        assert(scope_visible_sample_count() > before && scope_sample_period_ns() == period);
+        assert(scope_capture_window_start() + scope_trigger_screen_sample_pos() == edge);
+        ui_scope_step_timebase(-1);
+        assert(!scope_hold_view.count && scope_visible_sample_count() == before);
+        ui_handle_keys(KEY_LEFT);
+        assert(scope_visible_sample_count() < before && scope_frame_held());
+        ui_scope_step_vdiv(0, 1);
+        ui_handle_keys(KEY_CH1);
+        ui_handle_keys(KEY_F4);
+        ui_handle_keys(KEY_DOWN);
+        assert(scope_vdiv_ch[0] == 5 && scope_frame_held());
+        ui_handle_keys(KEY_OK);
+        assert(ui.running && !scope_hold_view.count && scope_view_timebase() == 7);
+
+        scope_clear_menus();
+        ui.running = 0;
+        ui.scope_timebase = SCOPE_SLOW_ROLL_TIMEBASE_START;
+        scope_slow_roll_count = 135;
+        ui_handle_keys(KEY_LEFT);
+        assert(scope_frame_held() && scope_slow_roll_active() && scope_slow_roll_count == 135);
+        assert(!scope_hold_view.count);
+    }
+    scope_frame_valid = scope_trigger_locked = 0;
 }
 
 static void test_free_trigger_keys(void) {
@@ -966,6 +1078,9 @@ int main(void) {
     test_remote_mode_change_repaints();
     test_remote_generator_control();
     test_scope_vertical_keys();
+    test_scope_direct_vdiv_keys();
+    test_move_disabled_channel();
+    test_hold_keys();
     test_free_trigger_keys();
     setup();
     ui.mode = UI_MODE_SCOPE;

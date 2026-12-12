@@ -50,7 +50,7 @@
 // The build sets this (see VERSION in the Makefile); the literal is the
 // fallback for host builds, and tests/dmm.c checks the two agree.
 #ifndef FIRMWARE_VERSION_TEXT
-#define FIRMWARE_VERSION_TEXT "v2026.12.8"
+#define FIRMWARE_VERSION_TEXT "v2026.12.9"
 #endif
 #ifndef SCOPE_UI_SAFE_STUB
 #define SCOPE_UI_SAFE_STUB 1
@@ -312,6 +312,11 @@ static uint8_t arb_samples[2048];
 static uint8_t scope_samples[SCOPE_SAMPLE_BYTES] __attribute__((aligned(4)));
 static uint8_t scope_capture_samples[SCOPE_SAMPLE_BYTES] __attribute__((aligned(4)));
 static uint8_t scope_frame_valid;
+// Digital zoom is a view of the frozen capture, never a new acquisition rate.
+static struct {
+    uint16_t count, anchor;
+    uint8_t timebase;
+} scope_hold_view;
 static uint16_t scope_frame_id;
 static uint8_t scope_min_raw[2];
 static uint8_t scope_max_raw[2];
@@ -337,6 +342,9 @@ static uint8_t scope_stream_active;
 static uint8_t scope_ch_enabled[2] = {1, 1};
 static uint8_t scope_probe_x10[2];
 static uint8_t scope_vdiv_ch[2];
+// Keep the voltage requested before a series of gain changes, even across clipping.
+static int32_t scope_trigger_target_mv;
+static uint8_t scope_trigger_target_valid;
 static uint8_t scope_coupling_dc[2] = {1, 1};
 static int16_t scope_zero_offset[2];
 static uint8_t scope_auto_zero_active;
@@ -787,12 +795,12 @@ static uint8_t scope_auto_time_service(void);
 static void scope_auto_channel_request(uint8_t mask);
 static void scope_auto_channel_service(void);
 static uint8_t scope_auto_channel_tune_vdiv(uint8_t idx);
-static void scope_set_channel_pos_from_avg(uint8_t idx);
 static void ui_apply_saved_runtime_settings(void);
 static uint8_t scope_any_menu_open(void);
 static uint8_t scope_softkey_menu_open(void);
 static void scope_clear_menus(void);
 static void scope_trace_invalidate(void);
+static void scope_clear_hold_zoom(void);
 static void scope_apply_settings_keep_frame(uint8_t keep_frame);
 static void ui_render_scope_frame(void);
 static uint32_t bode_step_freq_for(uint8_t step, uint8_t total_steps);
@@ -996,6 +1004,14 @@ static uint8_t scope_safe_timebase(void) {
     return ui.scope_timebase < SCOPE_TIMEBASE_COUNT ? ui.scope_timebase : SCOPE_TIMEBASE_DEFAULT;
 }
 
+static uint8_t scope_view_timebase(void) {
+    return scope_hold_view.count ? scope_hold_view.timebase : scope_safe_timebase();
+}
+
+static uint8_t scope_frame_held(void) {
+    return !ui.running && scope_frame_valid;
+}
+
 static uint8_t scope_slow_roll_active(void) {
     return ui.scope_display == SCOPE_DISPLAY_YT &&
            scope_safe_timebase() >= SCOPE_SLOW_ROLL_TIMEBASE_START;
@@ -1036,6 +1052,19 @@ static uint8_t scope_safe_vdiv(void) {
     uint8_t idx = ui.active_ch == 2u ? 1u : 0u;
 
     return scope_vdiv_ch[idx] < SCOPE_VDIV_COUNT ? scope_vdiv_ch[idx] : 0u;
+}
+
+static uint8_t scope_enabled_channel(void) {
+    uint8_t ch = ui.active_ch == 2u;
+    if (scope_ch_enabled[ch]) return ch;
+    ch ^= 1u;
+    return scope_ch_enabled[ch] ? ch : SETTINGS_SCOPE_CHANNEL_COUNT;
+}
+
+static uint8_t scope_direct_vdiv_channel(void) {
+    if (!ui.running || ui.scope_display == SCOPE_DISPLAY_XY || scope_fft_src ||
+        ui_math_menu_visible || scope_any_menu_open()) return SETTINGS_SCOPE_CHANNEL_COUNT;
+    return scope_enabled_channel();
 }
 
 static uint8_t scope_channel_range_index(uint8_t idx) {
@@ -1264,11 +1293,11 @@ static const char *scope_cursor_chip_label(void) {
 }
 
 static const char *scope_timebase_label(void) {
-    return scope_timebases[scope_safe_timebase()];
+    return scope_timebases[scope_view_timebase()];
 }
 
 static const char *scope_timebase_chip_label(void) {
-    return scope_timebases_short[scope_safe_timebase()];
+    return scope_timebases_short[scope_view_timebase()];
 }
 
 // The same range for the eye rather than for the host: "500mV", not the
@@ -2430,6 +2459,7 @@ static void draw_scope_measure_param_row(uint16_t x, uint16_t y) {
 }
 
 static uint16_t scope_visible_sample_count(void) {
+    if (scope_hold_view.count) return scope_hold_view.count;
     uint8_t timebase = scope_safe_timebase();
     uint32_t screen_ns;
     uint32_t sample_ns;
@@ -2466,6 +2496,7 @@ static int32_t scope_h_pos_sample_offset(void) {
 }
 
 static uint8_t scope_zoom_timebase(void) {
+    if (scope_hold_view.count) return scope_hold_view.count <= SCOPE_VISIBLE_SAMPLE_COUNT;
     return scope_safe_timebase() < 3u;
 }
 
@@ -2479,16 +2510,17 @@ typedef struct { uint16_t left, right; } scope_window_margins_t;
 static scope_window_margins_t scope_window_margins(void) {
     uint16_t guard = scope_yt_capture_guard();
     // In zoom the width is counted in intervals; reserve the right endpoint as well.
-    return (scope_window_margins_t){guard, guard + (guard && scope_zoom_timebase())};
+    return (scope_window_margins_t){guard, guard + ((guard || scope_hold_view.count) && scope_zoom_timebase())};
 }
 
 static uint16_t scope_capture_window_start(void) {
     uint16_t max_start = (uint16_t)(SCOPE_SAMPLE_COUNT - scope_visible_sample_count());
     int32_t start = scope_trigger_locked ? (int32_t)scope_trigger_offset :
         (int32_t)(max_start / 2u) + scope_h_pos_sample_offset();
-#if LEGACY_RING_TRIGGER
-    if (scope_trigger_locked) start -= scope_trigger_screen_sample_pos();
-#endif
+    if (scope_trigger_locked && (LEGACY_RING_TRIGGER || scope_hold_view.count)) {
+        uint16_t anchor = scope_hold_view.count ? scope_hold_view.anchor : scope_trigger_offset;
+        start = (int32_t)anchor - scope_trigger_screen_sample_pos();
+    }
 
     // Capture boundaries are not adjacent in time; never wrap a display window.
     scope_window_margins_t margins = scope_window_margins();
@@ -2638,6 +2670,10 @@ static int8_t scope_clamp_channel_pos(uint8_t idx, int16_t pos) {
     return (int8_t)pos;
 }
 
+static void scope_center_channel_zero(uint8_t ch) {
+    scope_ch_pos[ch] = scope_clamp_channel_pos(ch, scope_visible_grid_mid_y() - scope_channel_base_center_for(ch));
+}
+
 static int32_t scope_signed_round_div(int32_t value, int32_t divisor) {
     if (value >= 0) {
         return (value + divisor / 2) / divisor;
@@ -2702,7 +2738,7 @@ static uint8_t scope_cursor_x_from_value(uint8_t idx) {
         scope_safe_timebase();
     pos = scope_rescale_cursor_value_for_timebase(scope_cursor_time_value[idx],
                                                   scope_timebase_unit_ns[timebase],
-                                                  scope_timebase_unit_ns[scope_safe_timebase()]);
+                                                  scope_timebase_unit_ns[scope_view_timebase()]);
     raw = (int16_t)(128 + pos);
     if (raw < 0) {
         raw = 0;
@@ -2721,7 +2757,7 @@ static void scope_cursor_time_sync_screen(void) {
 static void scope_cursor_store_time_from_raw(uint8_t idx) {
     idx = idx ? 1u : 0u;
     scope_cursor_time_value[idx] = (int16_t)scope_cursor_x[idx] - 128;
-    scope_cursor_timebase[idx] = scope_safe_timebase();
+    scope_cursor_timebase[idx] = scope_view_timebase();
 }
 
 static int32_t scope_cursor_level_mv_from_raw(uint8_t raw) {
@@ -4759,6 +4795,7 @@ static void scope_apply_settings_keep_frame(uint8_t keep_frame) {
     scope_auto_zero_active = 0;
     scope_auto_zero_mask = 0;
     if (!keep_frame) {
+        scope_clear_hold_zoom();
         scope_frame_valid = 0;
         scope_trigger_offset = 0;
         scope_trigger_locked = 0;
@@ -4947,7 +4984,7 @@ static void scope_format_delta_time(char out[14]) {
     uint8_t x0 = scope_cursor_x[0];
     uint8_t x1 = scope_cursor_x[1];
     uint8_t dx = x0 > x1 ? (uint8_t)(x0 - x1) : (uint8_t)(x1 - x0);
-    uint32_t unit_ns = scope_timebase_unit_ns_value();
+    uint32_t unit_ns = scope_timebase_unit_ns[scope_view_timebase()];
     char number[11];
     uint8_t n;
 
@@ -5486,27 +5523,34 @@ static void draw_scope_status_scale(void) {
 
 // Bottom bar: [CH1 20 mV]   [50 ns] [RUN]   [CH2 20 mV]
 static void draw_scope_scale_status(uint16_t y, uint16_t bg) {
-    char ch1[16];
-    char ch2[16];
+    char range[16];
     char tb[16];
     const char *run = scope_run_label();
     uint16_t run_color = ui.running ? D_GREEN : D_AMBER;
+    uint8_t direct_ch = scope_direct_vdiv_channel();
     uint16_t tb_w;
     uint16_t run_w;
     int16_t x;
 
     lcd_rect(0, y, LCD_WIDTH, 19, bg);
-    scope_channel_range_text(0, ch1);
-    scope_channel_range_text(1, ch2);
     scope_pretty_value(scope_timebase_label(), tb, sizeof(tb));
 
-    scope_draw_pill(8, (uint16_t)(y + 1u), "CH1", scope_ch_enabled[0] ? ch1 : "off",
-                    scope_ch_enabled[0] ? scope_tint(C_CH1, bg) : D_CARD,
-                    scope_ch_enabled[0] ? C_CH1 : D_MUTED, scope_ch_enabled[0] ? D_TEXT : D_MUTED, bg);
-    scope_draw_pill((int16_t)(312 - (int16_t)scope_pill_width("CH2", scope_ch_enabled[1] ? ch2 : "off")),
-                    (uint16_t)(y + 1u), "CH2", scope_ch_enabled[1] ? ch2 : "off",
-                    scope_ch_enabled[1] ? scope_tint(C_CH2, bg) : D_CARD,
-                    scope_ch_enabled[1] ? C_CH2 : D_MUTED, scope_ch_enabled[1] ? D_TEXT : D_MUTED, bg);
+    for (uint8_t ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
+        const char *label = ch ? "CH2" : "CH1";
+        const char *value = "off";
+        uint16_t color = ch ? C_CH2 : C_CH1;
+        uint8_t enabled = scope_ch_enabled[ch];
+        uint8_t selected = ch == direct_ch;
+        if (enabled) {
+            scope_channel_range_text(ch, range);
+            value = range;
+        }
+        x = ch ? (int16_t)(312 - (int16_t)scope_pill_width(label, value)) : 8;
+        scope_draw_pill(x, (uint16_t)(y + 1u), label, value,
+                        selected ? color : enabled ? scope_tint(color, bg) : D_CARD,
+                        selected ? D_BG : enabled ? color : D_MUTED,
+                        selected ? D_BG : enabled ? D_TEXT : D_MUTED, bg);
+    }
 
     tb_w = scope_pill_width(0, tb);
     run_w = scope_pill_width(0, run);
@@ -5710,7 +5754,7 @@ static uint8_t scope_h_value_outside_visible(void) {
         scope_h_value_timebase :
         scope_safe_timebase();
     uint32_t value_unit = scope_timebase_unit_ns[value_timebase];
-    uint32_t visible_unit = scope_timebase_unit_ns[scope_safe_timebase()];
+    uint32_t visible_unit = scope_timebase_unit_ns[scope_view_timebase()];
     uint8_t mag = (uint8_t)(scope_h_value_pos < 0 ? -scope_h_value_pos : scope_h_value_pos);
     uint32_t whole;
     uint32_t rem;
@@ -6015,12 +6059,11 @@ static void scope_trace_line(int16_t x0, int16_t y0, int16_t x1, int16_t y1,
 // As on the original scope, join consecutive samples vertically at the
 // first sample's X. Coalesce flat runs without skipping any columns.
 static void scope_draw_columns(const scope_column_t *columns, uint16_t count, int16_t x0,
-                               int16_t top, int16_t bottom, uint8_t extra, uint16_t color) {
+                               int16_t top, int16_t bottom, uint16_t color) {
     for (uint16_t i = 0; i < count;) {
         uint16_t end = i + 1u;
         int16_t lo = columns[i].top, hi = columns[i].bottom;
         while (end < count && columns[end].top == lo && columns[end].bottom == hi) ++end;
-        hi += extra;
         if (lo < top) lo = top;
         if (hi > bottom) hi = bottom;
         if (lo <= hi) lcd_rect((uint16_t)(x0 + i), (uint16_t)lo, end - i,
@@ -6048,7 +6091,7 @@ static void draw_scope_afterglow_trace(uint8_t ch,
 
     uint16_t count = scope_after_count[ch];
     if (count > width + 1u) count = width + 1u;
-    scope_draw_columns(scope_after_columns[ch], count, x0, top, bottom, 0, scope_dim_color(color));
+    scope_draw_columns(scope_after_columns[ch], count, x0, top, bottom, scope_dim_color(color));
 }
 
 static void draw_scope_xy(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t gh, uint16_t color) {
@@ -6300,7 +6343,7 @@ static void roll_prepare_damage(void) {
                     if (prev_old < lo) lo = prev_old;
                     if (prev_old > hi) hi = prev_old;
                 }
-                scope_damage_include(roll_x(col ? col - 1 : col), lo, roll_x(col), hi + !ch);
+                scope_damage_include(roll_x(col ? col - 1 : col), lo, roll_x(col), hi);
             }
             scope_painted.y[ch][col] = y;
             prev_old = old; prev_new = y; prev_changed = changed;
@@ -6316,8 +6359,8 @@ static void roll_prepare_damage(void) {
     scope_painted.offset = offset;
 }
 
-static scope_column_t scope_clipped_column(scope_column_t c, uint8_t ch) {
-    unsigned lo = c.top, hi = c.bottom + !ch;
+static scope_column_t scope_clipped_column(scope_column_t c) {
+    unsigned lo = c.top, hi = c.bottom;
     if (lo < PLOT_Y + 1) lo = PLOT_Y + 1;
     if (hi > PLOT_Y + PLOT_H - 2) hi = PLOT_Y + PLOT_H - 2;
     return lo <= hi ? (scope_column_t){lo, hi} : (scope_column_t){255u, 0u};
@@ -6337,7 +6380,7 @@ static void scope_yt_prepare_damage(void) {
                                                               PLOT_Y + 1, PLOT_Y + PLOT_H - 2);
         for (uint16_t i = 0; i < trace->count; ++i) {
             scope_column_t prev = scope_painted.columns[ch][i];
-            scope_column_t next = scope_clipped_column(trace->columns[i], ch);
+            scope_column_t next = scope_clipped_column(trace->columns[i]);
             if (scope_partial && (prev.top != next.top || prev.bottom != next.bottom)) {
                 scope_damage_include(x + i, prev.top, x + i, prev.bottom);
                 scope_damage_include(x + i, next.top, x + i, next.bottom);
@@ -6410,9 +6453,6 @@ static void draw_scope_slow_roll_trace(uint8_t ch,
             continue;
         }
         scope_trace_line(prev_x, prev_y, x, y, top, bottom, color);
-        if (!ch) {
-            scope_trace_line(prev_x, prev_y + 1, x, y + 1, top, bottom, color);
-        }
         prev_x = x;
         prev_y = y;
     }
@@ -6448,8 +6488,7 @@ static void draw_scope_trace(uint16_t color,
         return; 
     }
 
-    scope_draw_columns(trace->columns, trace->count, x0, trace->min_y, trace->max_y,
-                       ch2 ? 0u : 1u, color);
+    scope_draw_columns(trace->columns, trace->count, x0, trace->min_y, trace->max_y, color);
 }
 
 static void ui_draw_math_waveform(uint16_t gx, uint16_t gy, uint16_t gw, uint16_t gh) {
@@ -8610,6 +8649,7 @@ static void dmm_step_group(uint8_t group, int8_t dir) {
 }
 
 static void scope_cycle_display(int8_t dir) {
+    scope_clear_hold_zoom();
     cycle_u8(&ui.scope_display, SCOPE_DISPLAY_COUNT, dir);
     scope_trigger_reset();
     scope_trace_invalidate();
@@ -8799,10 +8839,49 @@ static int8_t scope_h_pos_from_value(void) {
 
     return scope_rescale_h_pos_for_timebase(scope_h_value_pos,
                                             scope_timebase_unit_ns[value_timebase],
-                                            scope_timebase_unit_ns[scope_safe_timebase()]);
+                                            scope_timebase_unit_ns[scope_view_timebase()]);
+}
+
+static void scope_sync_hold_view(void) {
+    scope_h_pos = scope_h_pos_from_value();
+    scope_cursor_time_sync_screen();
+    // Persistence from another scale would look like a second signal.
+    scope_trace_cache[0].valid = scope_trace_cache[1].valid = 0;
+    scope_after_valid[0] = scope_after_valid[1] = 0;
+}
+
+static void scope_clear_hold_zoom(void) {
+    if (!scope_hold_view.count) return;
+    scope_hold_view.count = 0;
+    scope_sync_hold_view();
+}
+
+static void scope_step_hold_zoom(int8_t dir) {
+    if (ui.scope_display != SCOPE_DISPLAY_YT || scope_slow_roll_active() || scope_fft_src == 4u) return;
+    int next = (int)scope_view_timebase() + dir;
+    if (next < 0 || next >= SCOPE_SLOW_ROLL_TIMEBASE_START) return;
+    if (next == scope_safe_timebase()) {
+        scope_clear_hold_zoom();
+        return;
+    }
+    uint32_t period = scope_sample_period_ns();
+    uint32_t span = scope_timebase_unit_ns[next] * SCOPE_X_DIVS * 10u;
+    uint32_t intervals = (span + period / 2u) / period;
+    if (intervals < 2u || intervals + 1u > SCOPE_SAMPLE_COUNT - 2u * scope_yt_capture_guard()) return;
+
+    // Ring firmware reports the crossing; software triggering reports the left edge.
+    if (!scope_hold_view.count) {
+        scope_hold_view.anchor = scope_trigger_offset +
+            (LEGACY_RING_TRIGGER ? 0u : scope_trigger_screen_sample_pos());
+    }
+    scope_hold_view.timebase = (uint8_t)next;
+    // Interpolation uses intervals, min/max aggregation counts both endpoints.
+    scope_hold_view.count = (uint16_t)(intervals + (intervals > SCOPE_VISIBLE_SAMPLE_COUNT));
+    scope_sync_hold_view();
 }
 
 static void ui_apply_saved_runtime_settings(void) {
+    scope_trigger_target_valid = 0;
     ui.scope_timebase = ui_settings.scope_timebase;
     ui.scope_display = ui_settings.scope_display;
     ui.scope_cursor_mode = ui_settings.scope_cursor_mode;
@@ -8869,6 +8948,10 @@ static void ui_apply_saved_runtime_settings(void) {
 
 static void scope_step_timebase(int8_t dir) {
     scope_auto_cancel();
+    if (scope_frame_held()) {
+        scope_step_hold_zoom(dir);
+        return;
+    }
     cycle_u8(&ui.scope_timebase, SCOPE_TIMEBASE_COUNT, dir);
     scope_h_pos = scope_h_pos_from_value();
     scope_cursor_time_sync_screen();
@@ -8943,6 +9026,7 @@ static void scope_adjust_cursor_menu_value(int8_t dir, uint8_t repeat) {
 }
 
 static void scope_adjust_active_channel_zero(int8_t dir) {
+    if (scope_frame_held()) return;
     uint8_t idx = ui.active_ch == 2u ? 1u : 0u;
     int16_t next = (int16_t)(scope_zero_offset[idx] + dir * SCOPE_ZERO_STEP);
 
@@ -8975,7 +9059,7 @@ static void scope_adjust_h_pos(int8_t dir) {
     }
     scope_h_pos = (int8_t)next;
     scope_h_value_pos = scope_h_pos;
-    scope_h_value_timebase = scope_safe_timebase();
+    scope_h_value_timebase = scope_view_timebase();
     ui.scope_move_sel = SCOPE_MOVE_SEL_X;
     if (!LEGACY_RING_TRIGGER || !scope_trigger_locked) scope_trigger_reset();
     scope_trace_invalidate();
@@ -8987,9 +9071,8 @@ static void scope_transient_menu_touch(void) {
 
 static void scope_reset_move_positions(void) {
     uint8_t idx = ui.active_ch == 2u ? 1u : 0u;
-    int16_t pos = (int16_t)(scope_visible_grid_mid_y() - scope_channel_base_center_for(idx));
 
-    scope_ch_pos[idx] = scope_clamp_channel_pos(idx, pos);
+    scope_center_channel_zero(idx);
     scope_h_pos = 0;
     scope_h_value_pos = 0;
     scope_h_value_timebase = scope_safe_timebase();
@@ -9018,11 +9101,15 @@ static void scope_move_key_in_menu(void) {
 }
 
 static void scope_open_move_mode(void) {
+    uint8_t ch = scope_enabled_channel();
+    if (ch >= SETTINGS_SCOPE_CHANNEL_COUNT) return;
+    ui.active_ch = ch + 1u;
+    ui.scope_vdiv = scope_safe_vdiv();
+    scope_cursor_level_sync_screen();
     scope_clear_menus();
     ui.scope_move_mode = 1u;
     ui.scope_param = SCOPE_PARAM_POSITION;
     ui.scope_move_sel = SCOPE_MOVE_SEL_CHANNEL;
-    scope_ch_enabled[ui.active_ch == 2u ? 1u : 0u] = 1u;
     scope_transient_menu_touch();
     softkeys_flash_for(SCOPE_MOVE_MENU_MS);
 }
@@ -9054,22 +9141,53 @@ static void scope_toggle_active_channel_probe(void) {
     uint8_t idx = ui.active_ch == 2u ? 1u : 0u;
 
     scope_probe_x10[idx] ^= 1u;
+    if (idx == scope_trigger_source_index()) scope_trigger_target_valid = 0;
     scope_cursor_level_sync_screen();
     scope_trace_invalidate();
 }
 
-static void scope_cycle_active_channel_vdiv(int8_t dir) {
-    uint8_t idx = ui.active_ch == 2u ? 1u : 0u;
+static uint8_t scope_trigger_raw_for_mv(uint8_t ch, int32_t target_mv) {
+    if (!target_mv) return 128;
+    if (target_mv <= scope_raw_delta_mv(ch, SCOPE_TRIGGER_RAW_MIN)) return SCOPE_TRIGGER_RAW_MIN;
+    if (target_mv >= scope_raw_delta_mv(ch, SCOPE_TRIGGER_RAW_MAX)) return SCOPE_TRIGGER_RAW_MAX;
+#if HW_TARGET_HW40
+    float scale = scope_cal_probe_mv_per_code(ch);
+    if (scale) return (uint8_t)(128 + scope_round_mv((float)target_mv / scale));
+#endif
+    return (uint8_t)(128 + scope_signed_round_div(target_mv * scope_range_code_for_channel(ch),
+                            SCOPE_ADC_MV_NUMERATOR * (scope_probe_x10[ch] ? 10 : 1)));
+}
 
-    cycle_u8(&scope_vdiv_ch[idx], SCOPE_VDIV_COUNT, dir);
+static void scope_set_channel_vdiv(uint8_t ch, uint8_t range) {
+    if (scope_frame_held()) return;
+    uint8_t source = ch == scope_trigger_source_index();
+    if (source && !scope_trigger_target_valid) {
+        // Keep a tenth-volt setpoint if it maps to this code; AUTO can choose finer levels.
+        int32_t displayed = scope_trigger_tenths(ch) * 100;
+        scope_trigger_target_mv = scope_trigger_raw_for_mv(ch, displayed) == ui.scope_trigger_level
+            ? displayed : scope_raw_delta_mv(ch, ui.scope_trigger_level);
+        scope_trigger_target_valid = 1;
+    }
+    scope_vdiv_ch[ch] = range;
+    if (source) ui.scope_trigger_level = scope_trigger_raw_for_mv(ch, scope_trigger_target_mv);
     scope_auto_cancel();
     ui.scope_vdiv = scope_safe_vdiv();
     scope_cursor_level_sync_screen();
-    scope_apply_settings_keep_frame(0);
+    scope_apply_settings();
+}
+
+static void scope_cycle_active_channel_vdiv(int8_t dir) {
+    if (scope_frame_held()) return;
+    uint8_t ch = ui.active_ch == 2u;
+    uint8_t range = scope_vdiv_ch[ch];
+
+    cycle_u8(&range, SCOPE_VDIV_COUNT, dir);
+    scope_set_channel_vdiv(ch, range);
     scope_hw_arm();
 }
 
 static void scope_toggle_active_channel_coupling(void) {
+    if (scope_frame_held()) return;
     uint8_t idx = ui.active_ch == 2u ? 1u : 0u;
 
     scope_coupling_dc[idx] ^= 1u;
@@ -9078,6 +9196,7 @@ static void scope_toggle_active_channel_coupling(void) {
 
 static void scope_cycle_trigger_source(int8_t dir) {
     (void)dir;
+    scope_trigger_target_valid = 0;
     ui.scope_trigger_source = ui.scope_trigger_source == 2u ? 1u : 2u;
     scope_ch_enabled[scope_trigger_source_index()] = 1u;
     scope_trigger_reset();
@@ -9088,23 +9207,13 @@ static void scope_adjust_trigger_level(int8_t dir) {
     uint8_t ch = scope_trigger_source_index();
     int32_t current = ui.scope_trigger_level;
     int32_t target_mv = (scope_trigger_tenths(ch) + dir) * 100;
-    int32_t next;
-#if HW_TARGET_HW40
-    float scale = scope_cal_probe_mv_per_code(ch);
-    if (scale) {
-        float codes = (float)target_mv / scale;
-        next = 128 + scope_round_mv(codes < -128 ? -128 : codes > 127 ? 127 : codes);
-    } else
-#endif
-    {
-        next = 128 + scope_signed_round_div(target_mv * scope_range_code_for_channel(ch),
-                                  SCOPE_ADC_MV_NUMERATOR * (scope_probe_x10[ch] ? 10 : 1));
-    }
+    int32_t next = scope_trigger_raw_for_mv(ch, target_mv);
     // At a coarse range a single ADC code can already exceed one tenth of a volt.
     if ((dir > 0 && next <= current) || (dir < 0 && next >= current)) next = current + dir;
     if (next < SCOPE_TRIGGER_RAW_MIN) next = SCOPE_TRIGGER_RAW_MIN;
     if (next > SCOPE_TRIGGER_RAW_MAX) next = SCOPE_TRIGGER_RAW_MAX;
     if (next == current) return;
+    scope_trigger_target_valid = 0;
     ui.scope_trigger_level = (uint8_t)next;
     scope_trigger_reset();
     scope_trace_invalidate();
@@ -9341,6 +9450,7 @@ static uint8_t scope_auto_enabled_mask(uint8_t mask) {
 }
 
 static void scope_auto_seed_ranges(uint8_t mask) {
+    if (mask & (1u << scope_trigger_source_index())) scope_trigger_target_valid = 0;
     // Stock 2.0.2 starts at 50 mV/div, then only widens the input range.
     for (uint8_t ch = 0; ch < 2u; ++ch) {
         if (mask & (uint8_t)(1u << ch)) {
@@ -9547,18 +9657,14 @@ static void scope_auto_setup_request(uint8_t mask) {
     } else {
         ui.scope_trigger_source = 1u;
     }
+    scope_trigger_target_valid = 0;
     ui.scope_trigger_level = 128;
     ui.scope_timebase = 0;
     if ((mask & 0x03u) == 0x03u) {
         scope_ch_pos[0] = scope_clamp_channel_pos(0, 50);
         scope_ch_pos[1] = scope_clamp_channel_pos(1, -50);
     } else {
-        if (mask & 0x01u) {
-            scope_ch_pos[0] = 0;
-        }
-        if (mask & 0x02u) {
-            scope_ch_pos[1] = 0;
-        }
+        scope_center_channel_zero(mask == 0x02u);
     }
     scope_h_pos = 0;
     scope_h_value_pos = 0;
@@ -9569,17 +9675,42 @@ static void scope_auto_setup_request(uint8_t mask) {
     scope_hw_arm();
 }
 
+// Find the interval of zero-marker positions that keeps both extremes on the grid.
+// A single channel keeps 0 V centered; two channels prefer their separate lanes.
+static uint8_t scope_auto_fit_channel(uint8_t idx) {
+    int16_t height = (int16_t)scope_visible_grid_height();
+    int16_t top = scope_visible_grid_top_y();
+    int16_t base = scope_channel_base_center_for(idx);
+    int32_t vdiv = (int32_t)scope_vdiv_mv_for_channel(idx);
+    int32_t first = top + 2 + scope_mv_to_pixels(scope_raw_delta_mv(idx, scope_max_raw[idx]), vdiv, height);
+    int32_t last = top + height - 3 + scope_mv_to_pixels(scope_raw_delta_mv(idx, scope_min_raw[idx]), vdiv, height);
+    int32_t center = scope_visible_grid_mid_y();
+    if (scope_ch_enabled[idx ^ 1u]) {
+        int16_t delta = (int16_t)scope_avg_raw[idx] - 128;
+        center = base + (delta * 7 + (delta >= 0 ? 6 : -6)) / 12;
+        if (first <= last) {
+            if (center < first) center = first;
+            if (center > last) center = last;
+        }
+    }
+    scope_ch_pos[idx] = scope_clamp_channel_pos(idx, (int16_t)(center - base));
+    center = base + scope_ch_pos[idx];
+    return center >= first && center <= last;
+}
+
 static uint8_t scope_auto_channel_tune_vdiv(uint8_t idx) {
     // Widen-only tuning cannot oscillate at gain boundaries or amplify noise.
-    if (idx >= 2u || !scope_ch_enabled[idx] || !scope_auto_channel_steps_left[idx]) {
+    if (idx >= 2u || !scope_ch_enabled[idx]) {
         return 0;
     }
+    uint8_t fits = scope_auto_fit_channel(idx);
     uint8_t pp = scope_channel_pp_raw(idx);
     uint8_t vdiv = scope_vdiv_ch[idx];
     uint8_t clipped = (uint8_t)(scope_min_raw[idx] <= SCOPE_AUTO_Y_CLIP_LOW ||
                                 scope_max_raw[idx] >= SCOPE_AUTO_Y_CLIP_HIGH);
 
-    if ((!clipped && pp <= SCOPE_AUTO_Y_TARGET_MAX) || vdiv + 1u >= SCOPE_VDIV_COUNT) {
+    if ((fits && !clipped && pp <= SCOPE_AUTO_Y_TARGET_MAX) ||
+        !scope_auto_channel_steps_left[idx] || vdiv + 1u >= SCOPE_VDIV_COUNT) {
         return 0;
     }
     --scope_auto_channel_steps_left[idx];
@@ -9599,7 +9730,6 @@ static uint8_t scope_auto_channel_tune(uint8_t idx) {
         return 0;
     }
     changed = scope_auto_channel_tune_vdiv(idx);
-    scope_set_channel_pos_from_avg(idx);
     if (idx == scope_trigger_source_index()) {
         ui.scope_trigger_level = scope_channel_mid_raw(idx);
     }
@@ -9647,13 +9777,6 @@ static void scope_auto_channel_service(void) {
     if (!scope_auto_channel_mask) {
         scope_auto_cancel();
     }
-}
-
-static void scope_set_channel_pos_from_avg(uint8_t idx) {
-    int16_t delta = (int16_t)scope_avg_raw[idx] - 128;
-    int16_t pos = (int16_t)((delta * 7 + (delta >= 0 ? 6 : -6)) / 12);
-
-    scope_ch_pos[idx] = scope_clamp_channel_pos(idx, pos);
 }
 
 static void scope_adjust_selected_param(int8_t dir) {
@@ -10003,6 +10126,14 @@ static void ui_handle_horizontal_key(int8_t dir, uint8_t repeat) {
 
 static void ui_handle_vertical_key(int8_t screen_dir, uint8_t repeat) {
     if (ui.mode == UI_MODE_SCOPE && !scope_any_menu_open()) {
+        uint8_t ch = scope_direct_vdiv_channel();
+        if (!repeat && ch < SETTINGS_SCOPE_CHANNEL_COUNT) {
+            int range = (int)scope_vdiv_ch[ch] - screen_dir;
+            if (range >= 0 && range < SCOPE_VDIV_COUNT) {
+                scope_set_channel_vdiv(ch, (uint8_t)range);
+                ui_render_mode_content();
+            }
+        }
         return;
     }
     if (ui.mode == UI_MODE_GEN) {
@@ -10776,6 +10907,7 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
             } else if (ui.scope_trigger_menu) {
                 uint8_t idx = scope_trigger_source_index();
                 if (scope_frame_valid && ui.scope_trigger_mode != SCOPE_TRIGGER_FREE) {
+                    scope_trigger_target_valid = 0;
                     ui.scope_trigger_level = scope_channel_mid_raw(idx);
                 }
             } else if (ui.scope_channel_menu) {
@@ -10850,7 +10982,9 @@ static void ui_dispatch_keys(uint32_t events, uint8_t from_panel) {
         // CDC directions are logical. Correct the panel's voltage-axis edits
         // without changing menu navigation or the horizontal time position.
         if (from_panel && ui.mode == UI_MODE_SCOPE &&
-            (ui.scope_move_mode || (ui.scope_trigger_menu && ui.scope_param == SCOPE_PARAM_TRIG_LEVEL)))
+            (!scope_any_menu_open() || ui.scope_move_mode ||
+             (ui.scope_channel_menu && ui.scope_param == SCOPE_PARAM_GAIN) ||
+             (ui.scope_trigger_menu && ui.scope_param == SCOPE_PARAM_TRIG_LEVEL)))
             screen_dir = -screen_dir;
         ui_handle_vertical_key(screen_dir, (events & KEY_REPEAT) != 0);
         return;
@@ -11559,6 +11693,7 @@ void ui_set_main_mode(uint8_t mode) {
 void ui_scope_set_running(uint8_t run) {
     if (ui.mode == UI_MODE_SCOPE) {
         uint8_t resume = run && !ui.running;
+        if (resume) scope_clear_hold_zoom();
         ui.running = run ? 1u : 0u;
         ui_render_mode_content();
         if (resume && !scope_slow_roll_active()) {
@@ -11602,11 +11737,9 @@ void ui_inject_keys(uint32_t events) {
 
 void ui_scope_step_vdiv(uint8_t ch, int8_t dir) {
     if (ui.mode == UI_MODE_SCOPE && !scope_auto_zero_active && ch < 2u) {
-        cycle_u8(&scope_vdiv_ch[ch], SCOPE_VDIV_COUNT, dir);
-        scope_auto_cancel();
-        ui.scope_vdiv = scope_safe_vdiv();
-        scope_cursor_level_sync_screen();
-        scope_apply_settings();
+        uint8_t range = scope_vdiv_ch[ch];
+        cycle_u8(&range, SCOPE_VDIV_COUNT, dir);
+        scope_set_channel_vdiv(ch, range);
         ui_render_mode_content();
     }
 }

@@ -30,6 +30,8 @@ In addition to the stock multimeter, oscilloscope, and signal generator function
 - **Multimeter screen** with a large reading, a bar graph against the meter's current range (centred on zero in REL mode), a MIN / AVG / MAX row, and a dedicated live-wire card.
 - **Improved oscilloscope controls** with channel menus, trigger setup, move/cursor/measurement menus, rolling display, and clearer scale/readout handling.
 - **Oscilloscope hardware trigger:** On hardware revisions below 4.0 (`<HW4`), AUTO, NORM and SINGLE use the FPGA hardware trigger at up to 50 MS/s. HW4 still uses the software trigger; hardware triggering on HW4 needs testing.
+- **Oscilloscope quick controls:** While running in the main scope view, Left/Right adjusts time/div and Up/Down adjusts V/div for the highlighted channel. A short press of `AUTO` centers the 0 V marker when only one channel is enabled. Both channel traces use a one-pixel stroke in Y-T and Roll.
+- **Capture zoom:** In Y-T mode, use Left/Right during HOLD or after a SINGLE capture to inspect the stored samples. Zoom is limited to the recorded buffer. Press Play to resume at the original timebase. Rolling captures stay frozen at their original scale.
 - **Free-running acquisition:** press **TRIGGER**, then use **Up/Down** on **Mode** to select **FREE**. Unlike AUTO, FREE shows each finished acquisition without waiting for an edge. Switching back restores the previous source, edge and level. **Play** starts or holds acquisition without changing the selected trigger or cursor setting.
 - **Oscilloscope baseline calibration:** disconnect the signal and short each selected probe tip to its own ground. Hold `AUTO` in the scope to calibrate all nine voltage ranges on both channels, or open a channel menu first to calibrate only that channel. `MENU` cancels without replacing the previous calibration. This sets zero, not gain.
 - **Runtime USB mass storage** while the device is running.
@@ -123,12 +125,12 @@ make release
 
 Output files:
 
-- `dist/F2C23T-v2026.12.8-08008000.bin`
-- `dist/F2C23T-v2026.12.8-HW4.0-08007000.bin`
+- `dist/F2C23T-v2026.12.9-08008000.bin`
+- `dist/F2C23T-v2026.12.9-HW4.0-08007000.bin`
 
 Each image is checked against the flash layout it was built for, and the build
 fails if it does not fit its slot, if it would overlap the update staging area
-or the settings page, or if the staging area would cross a flash bank boundary.
+or the settings pages, or if the staging area would cross a flash bank boundary.
 `docs/memory-map.md` describes the layout and why the bank boundary matters.
 
 If no Rust toolchain provides `rust-lld`, point the build at the system LLVM linker:
@@ -163,8 +165,8 @@ This function never erases or programs the MCU's internal flash and never change
 
 Download the correct `.bin` file from the release assets:
 
-- Use `F2C23T-v2026.12.8-08008000.bin` if your device did **not** already have firmware `2.1.0` installed.
-- Use `F2C23T-v2026.12.8-HW4.0-08007000.bin` if your device already came with, or was already running, firmware `2.1.0`.
+- Use `F2C23T-v2026.12.9-08008000.bin` if your device did **not** already have firmware `2.1.0` installed.
+- Use `F2C23T-v2026.12.9-HW4.0-08007000.bin` if your device already came with, or was already running, firmware `2.1.0`.
 
 When upgrading to v2026.11.4, saved settings and user calibration from older OpenScope builds are not carried over. The new settings signature prevents data from another firmware from being interpreted as OpenScope settings.
 
@@ -231,7 +233,7 @@ The running firmware and update status can also be read over the USB serial
 port. A staging error stays available until the next update attempt or restart:
 
 ```
-VER?  ->  $VER,v2026.12.8,HW4.0
+VER?  ->  $VER,v2026.12.9,HW4.0
 UPD?  ->  $UPD,<state>,<error>,<bytes staged>,<expected size>
 ```
 

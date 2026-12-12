@@ -217,6 +217,37 @@ static void test_hw4_capture_edges(void) {
 }
 #endif
 
+static void test_held_window_bounds(void) {
+    setup();
+    ui.running = 0;
+    scope_trigger_locked = 1;
+    scope_trigger_offset = 500;
+    scope_h_value_pos = 0;
+    for (unsigned tb = 0; tb < SCOPE_SLOW_ROLL_TIMEBASE_START; ++tb) {
+        ui.scope_timebase = (uint8_t)tb;
+        uint32_t sample_ns = scope_sample_period_ns();
+        uint16_t original = scope_capture_window_start();
+        for (int dir = -1; dir <= 1; dir += 2) {
+            for (unsigned i = 0; i < SCOPE_TIMEBASE_COUNT; ++i) {
+                scope_step_hold_zoom(dir);
+                scope_plot_window_t w = scope_plot_window();
+                assert(scope_frame_held() && scope_trigger_locked && ui.scope_timebase == tb);
+                assert(scope_sample_period_ns() == sample_ns);
+                assert(w.count >= 2 && w.start >= scope_yt_capture_guard());
+                assert(w.start + w.count + w.zoom <= SCOPE_SAMPLE_COUNT - scope_yt_capture_guard());
+                assert(scope_view_timebase() < SCOPE_SLOW_ROLL_TIMEBASE_START);
+                if (scope_hold_view.count) {
+                    uint32_t span = scope_timebase_unit_ns[scope_view_timebase()] * SCOPE_X_DIVS * 10u;
+                    uint32_t intervals = w.zoom ? w.count : w.count - 1u;
+                    assert(intervals == (span + sample_ns / 2u) / sample_ns);
+                }
+            }
+            scope_clear_hold_zoom();
+            assert(scope_capture_window_start() == original && scope_view_timebase() == tb);
+        }
+    }
+}
+
 int main(void) {
     setup();
     ui.scope_timebase = 0;
@@ -239,6 +270,7 @@ int main(void) {
     test_incomplete_trigger_windows();
     test_auto_sweep();
     test_window_bounds();
+    test_held_window_bounds();
 #if HW_TARGET_HW40
     test_hw4_capture_edges();
 #endif

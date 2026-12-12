@@ -450,19 +450,51 @@ static void test_scope_trace_columns(void) {
     scope_column_t columns[sizeof(samples)];
     for (unsigned i=0; i<sizeof(samples); ++i)
         columns[i] = scope_column(samples[i], samples[i + (i+1u < sizeof(samples))]);
-    for (uint8_t extra = 0; extra <= 1; ++extra) {
-        memset(frame_buffer, 0, sizeof(frame_buffer));
-        host_display_begin_render();
-        scope_draw_columns(columns, sizeof(samples), 9, 29, 216, extra, C_CH1);
-        for (unsigned x = 0; x < LCD_WIDTH; ++x) {
-            for (unsigned y = 0; y < LCD_HEIGHT; ++y) {
-                int lit = 0;
-                if (x >= 9 && x < 311 && y >= 29 && y <= 216) {
-                    unsigned i = x - 9, a = samples[i];
-                    unsigned b = i + 1 < sizeof(samples) ? samples[i + 1] : a;
-                    lit = y >= (a < b ? a : b) && y <= (a > b ? a : b) + extra;
-                }
-                assert(frame_buffer[y * LCD_WIDTH + x] == (lit ? C_CH1 : 0));
+    memset(frame_buffer, 0, sizeof(frame_buffer));
+    host_display_begin_render();
+    scope_draw_columns(columns, sizeof(samples), 9, 29, 216, C_CH1);
+    for (unsigned x = 0; x < LCD_WIDTH; ++x) {
+        for (unsigned y = 0; y < LCD_HEIGHT; ++y) {
+            int lit = 0;
+            if (x >= 9 && x < 311 && y >= 29 && y <= 216) {
+                unsigned i = x - 9, a = samples[i];
+                unsigned b = i + 1 < sizeof(samples) ? samples[i + 1] : a;
+                lit = y >= (a < b ? a : b) && y <= (a > b ? a : b);
+            }
+            assert(frame_buffer[y * LCD_WIDTH + x] == (lit ? C_CH1 : 0));
+        }
+    }
+}
+
+static void test_single_pixel_traces(void) {
+    ui.mode = UI_MODE_SCOPE;
+    ui.overlay = UI_OVERLAY_NONE;
+    ui.chrome_visible = ui.softkeys_ms = 0;
+    ui.scope_display = SCOPE_DISPLAY_YT;
+    ui.scope_afterglow = 0;
+    ui.scope_cursor_mode = SCOPE_CURSOR_OFF;
+    ui.scope_trigger_mode = SCOPE_TRIGGER_FREE;
+    scope_clear_menus();
+    scope_math_mode = scope_hide_traces = scope_fft_src = scope_measure_visible = 0;
+    scope_ch_enabled[0] = scope_ch_enabled[1] = ui.running = scope_frame_valid = 1;
+    scope_ch_pos[0] = scope_ch_pos[1] = 0;
+    scope_h_pos = scope_roll_display_offset = 0;
+    memset(scope_samples, 128, sizeof(scope_samples));
+    memset(scope_slow_roll_raw, 128, sizeof(scope_slow_roll_raw));
+    scope_slow_roll_count = SCOPE_SLOW_ROLL_MAX_POINTS;
+
+    for (uint8_t roll = 0; roll < 2; ++roll) {
+        ui.scope_timebase = roll ? SCOPE_TIMEBASE_COUNT - 1u : SCOPE_TIMEBASE_DEFAULT;
+        assert(scope_slow_roll_active() == roll);
+        scope_trace_invalidate();
+        render(UI_RENDER_FULL);
+        for (uint8_t ch = 0; ch < 2; ++ch) {
+            int16_t y = scope_channel_base_center_for(ch);
+            uint16_t color = ch ? C_CH2 : C_CH1;
+            for (unsigned x = PLOT_X + 20u; x < PLOT_X + PLOT_W - 20u; ++x) {
+                assert(frame_buffer[y * LCD_WIDTH + x] == color);
+                assert(frame_buffer[(y - 1) * LCD_WIDTH + x] != color);
+                assert(frame_buffer[(y + 1) * LCD_WIDTH + x] != color);
             }
         }
     }
@@ -814,6 +846,7 @@ int main(void) {
     test_trigger_labels();
     test_trigger_line_position();
     test_scope_trace_columns();
+    test_single_pixel_traces();
     test_dense_trace();
     test_roll_damage();
     test_roll_trigger_tag_follows_pills();

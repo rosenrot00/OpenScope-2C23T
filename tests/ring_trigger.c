@@ -35,6 +35,12 @@ int main(void) {
     ui.scope_trigger_mode = SCOPE_TRIGGER_SINGLE;
     memset(scope_samples, 100, sizeof(scope_samples));
     assert(test_poll_frame() && scope_trigger_locked && scope_trigger_offset == 1024 && !ui.running);
+    unsigned before = arm_count;
+    scope_step_timebase(-1);
+    assert(scope_frame_held() && scope_hold_view.count && arm_count == before);
+    assert(scope_capture_window_start() + scope_trigger_screen_sample_pos() == 1024);
+    scope_step_timebase(1);
+    assert(!scope_hold_view.count && scope_frame_held() && arm_count == before);
     ui.running = 1;
     ui.scope_trigger_mode = SCOPE_TRIGGER_FREE;
     assert(!test_poll_frame() && (armed_config & 1));

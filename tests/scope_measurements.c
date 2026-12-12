@@ -144,6 +144,7 @@ void lcd_text(uint16_t x, uint16_t y, const char *text, uint16_t fg, uint16_t bg
 
 static void setup(void) {
     ui.mode = UI_MODE_SCOPE;
+    scope_trigger_target_valid = 0;
     ui.scope_display = SCOPE_DISPLAY_YT;
     ui.scope_timebase = 11;
     ui.active_ch = 1;
@@ -629,6 +630,80 @@ static void test_auto_selected_and_disabled(void) {
     assert(!configured_coupling[1]);
 }
 
+static void test_auto_single_channel_centering(void) {
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        setup();
+        ui.chrome_visible = 0;
+        uint8_t other = ch ^ 1u;
+        scope_ch_enabled[other] = 0;
+        scope_ch_pos[other] = 21;
+        scope_auto_setup_request(3);
+        assert(scope_channel_base_center_for(ch) + scope_ch_pos[ch] == scope_visible_grid_mid_y());
+
+        // A DC offset must not shift the zero marker away from the centre.
+        auto_fill_channel(ch, 80, 142, 160);
+        auto_fill_channel(other, 2, 128, 128);
+        auto_finish();
+        assert(scope_channel_base_center_for(ch) + scope_ch_pos[ch] == scope_visible_grid_mid_y());
+        assert(ui.scope_trigger_source == ch + 1u && ui.scope_trigger_level == 151u);
+        assert(!scope_ch_enabled[other] && scope_ch_pos[other] == 21);
+
+        scope_ch_pos[ch] = 0;
+        scope_auto_channel_request((uint8_t)(1u << ch));
+        auto_finish();
+        assert(scope_channel_base_center_for(ch) + scope_ch_pos[ch] == scope_visible_grid_mid_y());
+    }
+}
+
+static void test_auto_grid_fit(void) {
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        for (int sign = -1; sign <= 1; sign += 2) {
+            setup();
+            ui.chrome_visible = 0;
+            scope_ch_enabled[ch ^ 1u] = 0;
+            scope_auto_setup_request(3);
+            // 4.22 V is in the ADC range at 1 V/div but outside the centered graticule.
+            for (int i = 0; (scope_auto_time_active || scope_auto_channel_mask) && i < 40; ++i) {
+                int code = scope_vdiv_ch[ch] < 5 ? 127 : scope_vdiv_ch[ch] == 5 ? 112 : 56;
+                uint8_t level = (uint8_t)(128 + sign * code);
+                auto_fill_channel(ch, 2, level, level);
+                auto_frame();
+            }
+            assert(!scope_auto_time_active && !scope_auto_channel_mask);
+            assert(scope_vdiv_ch[ch] == 6 && scope_vdiv_ch[ch ^ 1u] == 5);
+            int16_t center = scope_channel_center(scope_channel_base_center_for(ch), ch);
+            assert(center == scope_visible_grid_mid_y());
+            int16_t y = scope_scaled_sample_y(ch, scope_min_raw[ch], center, PLOT_H, 0, 255);
+            assert(y > PLOT_Y && y < PLOT_Y + PLOT_H - 1);
+        }
+    }
+}
+
+static void test_trigger_voltage_ranges(void) {
+    for (uint8_t ch = 0; ch < 2; ++ch) {
+        for (int sign = -1; sign <= 1; sign += 2) {
+            setup();
+            ui.running = 1;
+            ui.scope_trigger_source = ch + 1;
+            ui.active_ch = 2u - ch;
+            ui.scope_trigger_level = (uint8_t)(128 + sign * 27);
+            scope_set_channel_vdiv(ch ^ 1u, 6);
+            assert(ui.scope_trigger_level == 128 + sign * 27);
+            scope_set_channel_vdiv(ch, 6);
+            assert(scope_trigger_tenths(ch) == sign * 10);
+            scope_set_channel_vdiv(ch, 0);
+            assert(ui.scope_trigger_level == (sign > 0 ? SCOPE_TRIGGER_RAW_MAX : SCOPE_TRIGGER_RAW_MIN));
+            scope_set_channel_vdiv(ch, 5);
+            assert(ui.scope_trigger_level == 128 + sign * 27);
+            scope_adjust_trigger_level(sign);
+            scope_set_channel_vdiv(ch, 4);
+            assert(scope_trigger_tenths(ch) == sign * 11);
+            scope_set_channel_vdiv(ch, 5);
+            assert(scope_trigger_tenths(ch) == sign * 11);
+        }
+    }
+}
+
 static void test_auto_weak_signal_and_source(void) {
     setup();
     scope_vdiv_ch[0] = 8;
@@ -990,6 +1065,23 @@ static void test_stock_voltage_scale(void) {
         scope_adjust_trigger_level(1);
         assert(scope_trigger_tenths(ch) == 1 && ui.scope_trigger_level == 128 +
             (unsigned)(100.0 * 255 * gain[ch][1] * 20 / 1e6 + 0.5));
+        ui.running = 1;
+        for (unsigned probe = 0; probe <= 1; ++probe) {
+            scope_probe_x10[ch] = probe;
+            scope_trigger_target_valid = 0;
+            ui.scope_trigger_level = 128;
+            scope_vdiv_ch[ch] = 3;
+            scope_adjust_trigger_level(1);
+            uint8_t initial = ui.scope_trigger_level;
+            scope_set_channel_vdiv(ch, 4); // crosses the HW4 low/high gain boundary
+            int target = probe ? 10 : 100;
+            int nearest = (int)(target * 255 * gain[ch][1] * scope_vdiv_range_code[4] / 1e6 + 0.5);
+            assert(ui.scope_trigger_level == 128 + nearest);
+            scope_set_channel_vdiv(ch, 3);
+            assert(ui.scope_trigger_level == initial);
+        }
+        scope_probe_x10[ch] = 0;
+        scope_vdiv_ch[ch] = 5;
     }
     memset(ui_settings.scope_gain_bits, 0, sizeof(gain));
     scope_load_gain_scale();
@@ -1127,6 +1219,9 @@ int main(void) {
     test_auto_range_boundary_and_budget();
     test_auto_channel_progress();
     test_auto_selected_and_disabled();
+    test_auto_single_channel_centering();
+    test_auto_grid_fit();
+    test_trigger_voltage_ranges();
     test_auto_weak_signal_and_source();
     test_auto_clipped();
     test_auto_channel_trigger_modes();
