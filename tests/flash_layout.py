@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 CHECK = Path(__file__).resolve().parents[1] / "tools" / "check_layout.py"
-STOCK = 0x080FF000
+RESERVED = 0x080FE800
 
 
 def check(app, size, stage, image="--layout-only"):
@@ -23,7 +23,7 @@ class CalibrationGuard(unittest.TestCase):
 
     def test_headroom_is_measured_to_exclusive_end(self):
         for gap in (2049, 2048, 0):
-            result = check(0x08007000, STOCK - 0x08084000 - gap, 0x08084000)
+            result = check(0x08007000, RESERVED - 0x08084000 - gap, 0x08084000)
             self.assertEqual(result.returncode, 0, result.stderr)
             if gap == 2049:
                 self.assertEqual(result.stderr, "")
@@ -37,14 +37,14 @@ class CalibrationGuard(unittest.TestCase):
             image.write_bytes(b"\0")
             for mode in ("--layout-only", image):
                 for slot, args in (
-                    ("staging", (0x08007000, STOCK - 0x08080000 + 1, 0x08080000)),
-                    ("application", (0x08080000, STOCK - 0x08080000 + 1, 0x08000000)),
-                    ("staging", (0x08008000, 0x2000, STOCK)),
+                    ("staging", (0x08007000, RESERVED - 0x08080000 + 1, 0x08080000)),
+                    ("application", (0x08080000, RESERVED - 0x08080000 + 1, 0x08000000)),
+                    ("staging", (0x08008000, 0x2000, RESERVED)),
                 ):
                     result = check(*args, image=mode)
                     self.assertNotEqual(result.returncode, 0)
                     self.assertIn(f"BLOCKED: {slot}", result.stderr)
-                    self.assertIn("0x080FF000..0x080FFFFF", result.stderr)
+                    self.assertIn("0x080FE800..0x080FFFFF", result.stderr)
                     self.assertIn("Back up and verify", result.stderr)
 
 

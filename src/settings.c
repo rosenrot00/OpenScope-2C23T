@@ -1,11 +1,14 @@
 #include "settings.h"
 
 #include "hw.h"
+#include "internal_flash.h"
+#include "crc32.h"
 
 #include <stdint.h>
 
 enum {
     SETTINGS_FLASH_BASE = 0x080FF800u,
+    SETTINGS_ALT_BASE = 0x080FE800u, // Never erase the intervening stock calibration page.
     SETTINGS_FLASH_SIZE = 2048u,
     // Written as the first word of the page when it is erased. A firmware
     // update never erases this page, so without it the settings left behind
@@ -13,6 +16,8 @@ enum {
     // record carries only an 8-bit type and an 8-bit XOR checksum, which
     // foreign data clears often enough to corrupt the restored settings.
     SETTINGS_PAGE_MAGIC = 0x2C23A501u,
+    SETTINGS_JOURNAL_MAGIC = 0x2C23A502u + HW_TARGET_HW40,
+    SETTINGS_COMMIT = 0x2C230000u,
     SETTINGS_PAGE_FIRST = SETTINGS_FLASH_BASE + 4u,
     SETTINGS_RECORD_MAGIC = 0xC6000000u,
     SETTINGS_RECORD_MAGIC_MASK = 0xFF000000u,
@@ -47,30 +52,22 @@ enum {
     SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI = 0xE0u,
     SETTINGS_STATE_BIAS_SOURCE = 0xE2u, // E1 is the legacy DMM record.
     SETTINGS_GAIN_FIRST = 0xE3u,
+    SETTINGS_STATE_SIGGEN_AMP = 0xEBu,
     SETTINGS_GAIN_WORDS = HW_TARGET_HW40 ? 8u : 0u,
     SETTINGS_SCOPE_BIAS_DEFAULT = 1861u,
     SETTINGS_SCOPE_BIAS_RATE_DEFAULT = 505u,
     SETTINGS_SCOPE_CAL_WORDS = SETTINGS_SCOPE_CHANNEL_COUNT * SETTINGS_SCOPE_RANGE_COUNT * 2,
     SETTINGS_STATE_WORDS = SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI -
                            SETTINGS_STATE_SCOPE_CORE + 1u,
-    SETTINGS_WRITE_BYTES = 4u * (2u + SETTINGS_SCOPE_CAL_WORDS + SETTINGS_STATE_WORDS + SETTINGS_GAIN_WORDS),
-    FLASH_BANK2_BASE = 0x08080000u,
-    FLASH_STS_BSY = 1u << 0,
-    FLASH_STS_PGERR = 1u << 2,
-    FLASH_STS_WRPRTERR = 1u << 4,
-    FLASH_STS_EOP = 1u << 5,
-    FLASH_CTRL_PG = 1u << 0,
-    FLASH_CTRL_PER = 1u << 1,
-    FLASH_CTRL_STRT = 1u << 6,
-    FLASH_CTRL_LOCK = 1u << 7,
+    // Commit/sequence, core, calibration, state, provenance, amplitude, gains, CRC32.
+    SETTINGS_SLOT_WORDS = 5u + SETTINGS_SCOPE_CAL_WORDS + SETTINGS_STATE_WORDS + SETTINGS_GAIN_WORDS,
+    SETTINGS_WRITE_BYTES = 4u * SETTINGS_SLOT_WORDS,
 };
 
 static uint8_t settings_loaded;
 static settings_state_t settings_cached;
 static settings_state_t settings_pending;
 static uint8_t settings_dirty;
-
-static void flash_program_word(uint32_t addr, uint32_t value);
 
 static void settings_scope_cal_defaults(settings_state_t *settings, uint8_t source) {
     for (uint8_t ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
@@ -582,6 +579,8 @@ static uint8_t settings_state_record_valid(uint32_t record, settings_state_t *se
         settings->siggen_duty_percent = (uint8_t)((payload >> 7) & 0x7Fu);
         settings->siggen_running = (uint8_t)((payload >> 14) & 0x01u);
         settings->siggen_freq_unit = (uint8_t)((payload >> 15) & 0x01u);
+    } else if (type == SETTINGS_STATE_SIGGEN_AMP) {
+        settings->siggen_amp_tenths_v = (uint8_t)payload;
     } else if (type == SETTINGS_STATE_SIGGEN_FREQ_LO) {
         settings->siggen_freq_hz = (settings->siggen_freq_hz & 0xFFFF0000u) | payload;
     } else if (type == SETTINGS_STATE_SIGGEN_FREQ_HI) {
@@ -644,8 +643,15 @@ static uint8_t settings_state_record_valid(uint32_t record, settings_state_t *se
     return 1;
 }
 
-static void settings_write_state_records(uint32_t *addr, const settings_state_t *settings) {
+static uint32_t *settings_encode_records(uint32_t *out, const settings_state_t *settings) {
     uint16_t payload;
+    *out++ = settings_record_for(settings);
+    for (uint8_t ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
+        for (uint8_t r = 0; r < SETTINGS_SCOPE_RANGE_COUNT; ++r) {
+            *out++ = settings_scope_cal_record(0, ch, r, settings->scope_bias[ch][r]);
+            *out++ = settings_scope_cal_record(1, ch, r, settings->scope_bias_rate[ch][r]);
+        }
+    }
 
     payload = (uint16_t)((settings->scope_timebase & 0x1Fu) |
                          ((settings->scope_display & 0x03u) << 5) |
@@ -656,13 +662,11 @@ static void settings_write_state_records(uint32_t *addr, const settings_state_t 
                          ((settings->scope_afterglow & 0x01u) << 13) |
                          ((settings->scope_measure_visible & 0x01u) << 14) |
                          ((settings->scope_active_ch == 2u ? 1u : 0u) << 15));
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SCOPE_CORE, payload));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SCOPE_CORE, payload);
 
     payload = (uint16_t)((settings->scope_trigger_level & 0xFFu) |
                          ((settings->scope_measure_param & 0x07u) << 8));
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SCOPE_TRIGGER, payload));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SCOPE_TRIGGER, payload);
 
     for (uint8_t ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
         payload = (uint16_t)((settings->scope_ch_enabled[ch] & 0x01u) |
@@ -670,37 +674,27 @@ static void settings_write_state_records(uint32_t *addr, const settings_state_t 
                              ((settings->scope_vdiv[ch] & 0x0Fu) << 2) |
                              ((settings->scope_coupling_dc[ch] & 0x01u) << 6) |
                              ((uint16_t)settings_encode_pos(settings->scope_ch_pos[ch]) << 7));
-        flash_program_word(*addr,
-                           settings_state_record(ch ? SETTINGS_STATE_SCOPE_CH1 : SETTINGS_STATE_SCOPE_CH0,
-                                                 payload));
-        *addr += 4u;
+        *out++ = settings_state_record(ch ? SETTINGS_STATE_SCOPE_CH1 : SETTINGS_STATE_SCOPE_CH0, payload);
     }
 
     payload = (uint16_t)((settings->scope_measure_mask[0] & 0x3Fu) |
                          ((settings->scope_measure_mask[1] & 0x3Fu) << 6));
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SCOPE_MEASURE, payload));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SCOPE_MEASURE, payload);
 
     payload = (uint16_t)((settings->siggen_wave & 0x1Fu) |
                          ((settings->siggen_param & 0x03u) << 5) |
                          ((settings->siggen_duty_percent & 0x7Fu) << 7) |
                          ((settings->siggen_running & 0x01u) << 14) |
                          ((settings->siggen_freq_unit & 0x01u) << 15));
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_CORE, payload));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_CORE, payload);
 
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_FREQ_LO,
-                                                    (uint16_t)settings->siggen_freq_hz));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_FREQ_HI,
-                                                    (uint16_t)(settings->siggen_freq_hz >> 16)));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_FREQ_LO, (uint16_t)settings->siggen_freq_hz);
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_FREQ_HI, (uint16_t)(settings->siggen_freq_hz >> 16));
 
     payload = (uint16_t)((settings_encode_pos(settings->scope_h_value_pos) & 0xFFu) |
                          ((settings->scope_h_value_timebase & 0x1Fu) << 8) |
                          ((settings->siggen_freq_unit & 0x02u) << 12));
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SCOPE_POS, payload));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SCOPE_POS, payload);
 
     payload = (uint16_t)((settings->scope_math_mode & 0x01u) |
                          ((settings->scope_math_op & 0x03u) << 1) |
@@ -710,71 +704,43 @@ static void settings_write_state_records(uint32_t *addr, const settings_state_t 
                          ((settings->scope_fft_display & 0x03u) << 10) |
                          ((settings->scope_hide_traces & 0x03u) << 12) |
                          ((settings->scope_fft_src & 0x04u) << 12));
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_MATH_MENU, payload));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_MATH_MENU, payload);
 
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_BODE_START_LO,
-                                                    (uint16_t)settings->bode_start_hz));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_BODE_START_HI,
-                                                    (uint16_t)(settings->bode_start_hz >> 16)));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_BODE_STOP_LO,
-                                                    (uint16_t)settings->bode_stop_hz));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_BODE_STOP_HI,
-                                                    (uint16_t)(settings->bode_stop_hz >> 16)));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_BODE_CFG,
-                                                    (uint16_t)settings->bode_steps));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_BODE_START_LO, (uint16_t)settings->bode_start_hz);
+    *out++ = settings_state_record(SETTINGS_STATE_BODE_START_HI, (uint16_t)(settings->bode_start_hz >> 16));
+    *out++ = settings_state_record(SETTINGS_STATE_BODE_STOP_LO, (uint16_t)settings->bode_stop_hz);
+    *out++ = settings_state_record(SETTINGS_STATE_BODE_STOP_HI, (uint16_t)(settings->bode_stop_hz >> 16));
+    *out++ = settings_state_record(SETTINGS_STATE_BODE_CFG, (uint16_t)settings->bode_steps);
 
     payload = (uint16_t)((settings->siggen_sweep_mode & 3u) |
                          ((settings->siggen_fm_mode & 1u) << 2) |
                          ((settings->siggen_fm_source & 3u) << 3));
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_FM, payload));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_FM, payload);
 
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_MS_LO,
-                                                    (uint16_t)settings->siggen_sweep_ms));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_MS_HI,
-                                                    (uint16_t)(settings->siggen_sweep_ms >> 16)));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_MS_LO, (uint16_t)settings->siggen_sweep_ms);
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_MS_HI, (uint16_t)(settings->siggen_sweep_ms >> 16));
 
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_FM_FREQ_LO,
-                                                    (uint16_t)settings->siggen_fm_freq_hz));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_FM_FREQ_HI,
-                                                    (uint16_t)(settings->siggen_fm_freq_hz >> 16)));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_FM_FREQ_LO, (uint16_t)settings->siggen_fm_freq_hz);
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_FM_FREQ_HI, (uint16_t)(settings->siggen_fm_freq_hz >> 16));
 
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_START_LO,
-                                                    (uint16_t)settings->siggen_sweep_start_hz));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_START_HI,
-                                                    (uint16_t)(settings->siggen_sweep_start_hz >> 16)));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_START_LO, (uint16_t)settings->siggen_sweep_start_hz);
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_START_HI, (uint16_t)(settings->siggen_sweep_start_hz >> 16));
 
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_STOP_LO,
-                                                    (uint16_t)settings->siggen_sweep_stop_hz));
-    *addr += 4u;
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI,
-                                                    (uint16_t)(settings->siggen_sweep_stop_hz >> 16)));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_STOP_LO, (uint16_t)settings->siggen_sweep_stop_hz);
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_STOP_HI, (uint16_t)(settings->siggen_sweep_stop_hz >> 16));
     payload = settings->scope_bias_source[0] | (settings->scope_bias_source[1] << 2);
 #if HW_TARGET_HW40
     for (unsigned i = 0; i < 4; ++i) {
         uint32_t bits = settings->scope_gain_bits[i / 2][i % 2];
         uint8_t type = SETTINGS_GAIN_FIRST + 2u * i;
-        flash_program_word(*addr, settings_state_record(type, (uint16_t)bits));
-        flash_program_word(*addr + 4u, settings_state_record(type + 1u, bits >> 16));
-        *addr += 8u;
+        *out++ = settings_state_record(type, (uint16_t)bits);
+        *out++ = settings_state_record(type + 1u, bits >> 16);
     }
     payload |= (settings->scope_scale_source[0] << 4) | (settings->scope_scale_source[1] << 6);
 #endif
-    flash_program_word(*addr, settings_state_record(SETTINGS_STATE_BIAS_SOURCE, payload));
-    *addr += 4u;
+    *out++ = settings_state_record(SETTINGS_STATE_BIAS_SOURCE, payload);
+    *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_AMP, settings->siggen_amp_tenths_v);
+    return out;
 }
 
 static uint8_t settings_legacy_record_valid(uint32_t record, uint8_t *mode) {
@@ -800,7 +766,7 @@ static uint8_t valid_hw4_gain(uint32_t bits) {
 static uint8_t read_gain_pair(settings_state_t *s, uint32_t addr, uint32_t lo) {
     unsigned tag = lo >> 24;
     if (tag < SETTINGS_GAIN_FIRST || tag >= SETTINGS_GAIN_FIRST + SETTINGS_GAIN_WORDS ||
-        ((tag - SETTINGS_GAIN_FIRST) & 1u) || addr + 4u >= SETTINGS_FLASH_BASE + SETTINGS_FLASH_SIZE) return 0;
+        ((tag - SETTINGS_GAIN_FIRST) & 1u)) return 0;
     uint32_t hi = REG32(addr + 4u);
     uint16_t l = (uint16_t)(lo >> 8), h = (uint16_t)(hi >> 8);
     if (lo != settings_state_record(tag, l) || hi != settings_state_record(tag + 1u, h)) return 0;
@@ -812,12 +778,54 @@ static uint8_t read_gain_pair(settings_state_t *s, uint32_t addr, uint32_t lo) {
 }
 #endif
 
+typedef struct {
+    uint32_t page, addr;
+    uint16_t sequence;
+} settings_slot_t;
+
+static settings_slot_t settings_latest_slot(void) {
+    settings_slot_t last = {0};
+    const uint32_t pages[] = { SETTINGS_FLASH_BASE, SETTINGS_ALT_BASE };
+    for (unsigned p = 0; p < 2; ++p) {
+        uint32_t page = pages[p];
+        if (REG32(page) != SETTINGS_JOURNAL_MAGIC) continue;
+        for (uint32_t addr = page + 4u; addr + SETTINGS_WRITE_BYTES <= page + SETTINGS_FLASH_SIZE;
+             addr += SETTINGS_WRITE_BYTES) {
+            uint32_t tag = REG32(addr);
+            if ((tag & 0xFFFF0000u) != SETTINGS_COMMIT) continue;
+            uint16_t seq = (uint16_t)tag;
+            if (last.addr && (int16_t)(seq - last.sequence) <= 0) continue;
+            uint32_t crc = crc32_ieee((const uint8_t *)&REG32(addr), SETTINGS_WRITE_BYTES - 4u);
+            if (crc == REG32(addr + SETTINGS_WRITE_BYTES - 4u)) {
+                last = (settings_slot_t){page, addr, seq};
+            }
+        }
+    }
+    return last;
+}
+
 static uint8_t settings_read_page(settings_state_t *latest) {
     uint8_t found = 0;
-    if (REG32(SETTINGS_FLASH_BASE) != SETTINGS_PAGE_MAGIC) {
+    settings_slot_t last = settings_latest_slot();
+    uint32_t start = SETTINGS_PAGE_FIRST, end = SETTINGS_FLASH_BASE + SETTINGS_FLASH_SIZE;
+    if (last.addr) {
+        start = last.addr + 4u;
+        end = last.addr + SETTINGS_WRITE_BYTES - 4u;
+    } else if (REG32(SETTINGS_FLASH_BASE) != SETTINGS_PAGE_MAGIC) {
         return 0;
+    } else {
+        // v2026.11.12 through v2026.12.8 wrote provenance last. Ignore a torn
+        // append after it, but still accept older pages without that record.
+        uint32_t complete = 0;
+        for (uint32_t addr = start; addr < end; addr += 4u) {
+            uint32_t word = REG32(addr);
+            if (word == UINT32_MAX) break;
+            if (word == settings_state_record(SETTINGS_STATE_BIAS_SOURCE, (uint16_t)(word >> 8)))
+                complete = addr + 4u;
+        }
+        if (complete) end = complete;
     }
-    for (uint32_t addr = SETTINGS_PAGE_FIRST; addr < SETTINGS_FLASH_BASE + SETTINGS_FLASH_SIZE; addr += 4u) {
+    for (uint32_t addr = start; addr < end; addr += 4u) {
         uint32_t record = REG32(addr);
         uint8_t legacy_mode;
 
@@ -831,7 +839,7 @@ static uint8_t settings_read_page(settings_state_t *latest) {
         } else if (settings_state_record_valid(record, latest)) {
             found = 1;
 #if HW_TARGET_HW40
-        } else if (read_gain_pair(latest, addr, record)) {
+        } else if (addr + 4u < end && read_gain_pair(latest, addr, record)) {
             addr += 4u;
             found = 1;
 #endif
@@ -904,129 +912,56 @@ static void settings_ensure_loaded(void) {
     }
 }
 
-static volatile uint32_t *flash_sts_reg(uint32_t addr) {
-    return addr >= FLASH_BANK2_BASE ?
-        (volatile uint32_t *)(FLASH_R_BASE + 0x4Cu) :
-        (volatile uint32_t *)(FLASH_R_BASE + 0x0Cu);
-}
-
-static volatile uint32_t *flash_ctrl_reg(uint32_t addr) {
-    return addr >= FLASH_BANK2_BASE ?
-        (volatile uint32_t *)(FLASH_R_BASE + 0x50u) :
-        (volatile uint32_t *)(FLASH_R_BASE + 0x10u);
-}
-
-static volatile uint32_t *flash_addr_reg(uint32_t addr) {
-    return addr >= FLASH_BANK2_BASE ?
-        (volatile uint32_t *)(FLASH_R_BASE + 0x54u) :
-        (volatile uint32_t *)(FLASH_R_BASE + 0x14u);
-}
-
-static volatile uint32_t *flash_keyr_reg(uint32_t addr) {
-    return addr >= FLASH_BANK2_BASE ?
-        (volatile uint32_t *)(FLASH_R_BASE + 0x44u) :
-        (volatile uint32_t *)(FLASH_R_BASE + 0x04u);
-}
-
-static void flash_wait(uint32_t addr) {
-    volatile uint32_t *sts = flash_sts_reg(addr);
-
-    while (*sts & FLASH_STS_BSY) {
+static uint8_t settings_blank(uint32_t addr, uint32_t bytes) {
+    for (uint32_t i = 0; i < bytes; i += 4u) {
+        if (REG32(addr + i) != UINT32_MAX) return 0;
     }
+    return 1;
 }
 
-static void flash_unlock(uint32_t addr) {
-    volatile uint32_t *ctrl = flash_ctrl_reg(addr);
-    volatile uint32_t *keyr = flash_keyr_reg(addr);
-
-    if (*ctrl & FLASH_CTRL_LOCK) {
-        *keyr = 0x45670123u;
-        *keyr = 0xCDEF89ABu;
+static uint8_t settings_program_word(uint32_t addr, uint32_t word) {
+    for (unsigned shift = 0; shift <= 16; shift += 16) {
+        uint16_t half = (uint16_t)(word >> shift);
+        if (half != UINT16_MAX && !flash_program_halfword(addr + shift / 8u, half)) return 0;
     }
+    return REG32(addr) == word;
 }
 
-static void flash_lock(uint32_t addr) {
-    *flash_ctrl_reg(addr) |= FLASH_CTRL_LOCK;
-}
+static uint8_t settings_write(const settings_state_t *settings) {
+    settings_slot_t last = settings_latest_slot();
+    uint32_t page = last.page;
+    uint32_t addr = last.addr ? last.addr + SETTINGS_WRITE_BYTES : 0;
+    uint32_t words[SETTINGS_SLOT_WORDS];
+    words[0] = SETTINGS_COMMIT | (uint16_t)(last.sequence + 1u);
+    if (settings_encode_records(words + 1, settings) != words + SETTINGS_SLOT_WORDS - 1u) return 0;
+    words[SETTINGS_SLOT_WORDS - 1u] = crc32_ieee((const uint8_t *)words, sizeof(words) - 4u);
 
-static void flash_clear_status(uint32_t addr) {
-    *flash_sts_reg(addr) = FLASH_STS_EOP | FLASH_STS_PGERR | FLASH_STS_WRPRTERR;
-}
-
-static void flash_erase_settings_page(void) {
-    volatile uint32_t *ctrl = flash_ctrl_reg(SETTINGS_FLASH_BASE);
-    volatile uint32_t *addr_reg = flash_addr_reg(SETTINGS_FLASH_BASE);
-
-    flash_wait(SETTINGS_FLASH_BASE);
-    flash_clear_status(SETTINGS_FLASH_BASE);
-    *ctrl |= FLASH_CTRL_PER;
-    *addr_reg = SETTINGS_FLASH_BASE;
-    *ctrl |= FLASH_CTRL_STRT;
-    flash_wait(SETTINGS_FLASH_BASE);
-    *ctrl &= ~FLASH_CTRL_PER;
-    flash_clear_status(SETTINGS_FLASH_BASE);
-}
-
-static void flash_program_halfword(uint32_t addr, uint16_t value) {
-    volatile uint32_t *ctrl = flash_ctrl_reg(addr);
-
-    flash_wait(addr);
-    flash_clear_status(addr);
-    *ctrl |= FLASH_CTRL_PG;
-    REG16(addr) = value;
-    flash_wait(addr);
-    *ctrl &= ~FLASH_CTRL_PG;
-    flash_clear_status(addr);
-}
-
-static void flash_program_word(uint32_t addr, uint32_t value) {
-    flash_program_halfword(addr, (uint16_t)value);
-    flash_program_halfword(addr + 2u, (uint16_t)(value >> 16));
-}
-
-static uint32_t settings_first_free_addr(void) {
-    for (uint32_t addr = SETTINGS_PAGE_FIRST; addr < SETTINGS_FLASH_BASE + SETTINGS_FLASH_SIZE; addr += 4u) {
-        if (REG32(addr) == 0xFFFFFFFFu) {
-            return addr;
-        }
+    // Skip torn slots: a missing commit does not mean the payload is erased.
+    while (addr && addr + SETTINGS_WRITE_BYTES <= page + SETTINGS_FLASH_SIZE &&
+           !settings_blank(addr, SETTINGS_WRITE_BYTES)) addr += SETTINGS_WRITE_BYTES;
+    uint8_t rotate = !addr || addr + SETTINGS_WRITE_BYTES > page + SETTINGS_FLASH_SIZE;
+    if (rotate) {
+        // A legacy page on first upgrade is also a valid fallback.
+        if (!page && REG32(SETTINGS_FLASH_BASE) == SETTINGS_PAGE_MAGIC) page = SETTINGS_FLASH_BASE;
+        page = page == SETTINGS_FLASH_BASE ? SETTINGS_ALT_BASE : SETTINGS_FLASH_BASE;
+        addr = page + 4u;
     }
-    return 0;
-}
 
-static void settings_write(const settings_state_t *settings) {
-    uint32_t addr;
-    uint32_t record = settings_record_for(settings);
-
+    if (!flash_wait(page)) return 0;
     __asm__ volatile("cpsid i" ::: "memory");
-    flash_unlock(SETTINGS_FLASH_BASE);
-    // Claim the page before appending: an unsigned page may hold another
-    // firmware's data, which must be erased rather than written past.
-    if (REG32(SETTINGS_FLASH_BASE) != SETTINGS_PAGE_MAGIC) {
-        addr = 0;
-    } else {
-        addr = settings_first_free_addr();
+    flash_unlock(page);
+    FLASH_CTRL_OF(page) &= ~(FLASH_CTRL_PER | FLASH_CTRL_PG);
+    uint8_t ok = !rotate || (flash_erase_page(page) && settings_blank(page, SETTINGS_FLASH_SIZE) &&
+                             settings_program_word(page, SETTINGS_JOURNAL_MAGIC));
+    for (unsigned i = 1; ok && i < SETTINGS_SLOT_WORDS; ++i) {
+        ok = settings_program_word(addr + i * 4u, words[i]);
     }
-    if (!addr || addr + SETTINGS_WRITE_BYTES > SETTINGS_FLASH_BASE + SETTINGS_FLASH_SIZE) {
-        flash_erase_settings_page();
-        flash_program_word(SETTINGS_FLASH_BASE, SETTINGS_PAGE_MAGIC);
-        addr = SETTINGS_PAGE_FIRST;
-    }
-    flash_program_word(addr, record);
-    addr += 4u;
-    for (uint8_t ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
-        for (uint8_t range = 0; range < SETTINGS_SCOPE_RANGE_COUNT; ++range) {
-            flash_program_word(addr, settings_scope_cal_record(0, ch, range, settings->scope_bias[ch][range]));
-            addr += 4u;
-            flash_program_word(addr, settings_scope_cal_record(1, ch, range, settings->scope_bias_rate[ch][range]));
-            addr += 4u;
-        }
-    }
-    settings_write_state_records(&addr, settings);
-    flash_lock(SETTINGS_FLASH_BASE);
+    // The high halfword of the commit is the final write, after all readbacks.
+    if (ok) ok = settings_program_word(addr, words[0]);
+    if (!(FLASH_STS_OF(page) & FLASH_STS_BSY)) flash_lock(page);
     __asm__ volatile("cpsie i" ::: "memory");
-
-    settings_copy(&settings_cached, settings);
-    settings_loaded = 1;
+    if (ok) settings_copy(&settings_cached, settings);
+    return ok;
 }
 
 void settings_note(const settings_state_t *settings) {
@@ -1057,8 +992,7 @@ void settings_flush(void) {
         return;
     }
 
-    settings_write(&settings_pending);
-    settings_dirty = 0;
+    if (settings_write(&settings_pending)) settings_dirty = 0;
 }
 
 void settings_factory_reset(void) {
@@ -1070,8 +1004,7 @@ void settings_factory_reset(void) {
     // anything reads it in between.
     settings_defaults(&defaults, SETTINGS_BIAS_DEFAULT);
     settings_clamp(&defaults);
-    settings_write(&defaults);
+    settings_ensure_loaded();
     settings_copy(&settings_pending, &defaults);
-    settings_dirty = 0;
-    settings_loaded = 1;
+    settings_dirty = !settings_write(&defaults);
 }

@@ -1,4 +1,5 @@
 #include "bootloader.h"
+#include "crc32.h"
 #include "hw.h"
 
 _Static_assert(BOOTLOADER_SIZE == (HW_TARGET_HW40 ? 0x7000u : 0x8000u),
@@ -34,14 +35,7 @@ const uint8_t *bootloader_source(void) {
 }
 
 uint32_t bootloader_crc32(const uint8_t *data, uint32_t len) {
-    uint32_t crc = 0xFFFFFFFFu;
-    while (len--) {
-        crc ^= *data++;
-        for (uint8_t bit = 0; bit < 8u; ++bit) {
-            crc = (crc >> 1) ^ ((crc & 1u) ? 0xEDB88320u : 0u);
-        }
-    }
-    return ~crc;
+    return crc32_ieee(data, len);
 }
 
 static uint8_t bootloader_append(char *out, uint16_t capacity, uint16_t *pos,

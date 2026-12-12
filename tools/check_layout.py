@@ -6,7 +6,7 @@ overwrites the application, so three things have to hold at build time:
 
   * the image fits the application slot;
   * the application slot does not run into the staging area;
-  * neither region runs into the stock/OpenScope settings pages at 0x080FF000, and
+  * neither region runs into the stock/OpenScope settings pages at 0x080FE800, and
     stays inside the 1 MiB flash.
 
 It also fails when the staging area straddles 0x08080000. The flash is two
@@ -23,7 +23,7 @@ from pathlib import Path
 FLASH_BASE = 0x08000000
 FLASH_END = 0x08100000
 BANK2_BASE = 0x08080000
-STOCK_CONFIG_BASE = 0x080FF000
+RESERVED_BASE = 0x080FE800
 ERASE_PAGE_BYTES = 2048
 WARN_RATIO = 0.90
 
@@ -52,12 +52,12 @@ def main() -> int:
     regions = (("application", app_base, app_end), ("staging", stage_base, stage_end))
     backup = (
         f"Back up and verify each device's stock calibration and OpenScope settings "
-        f"off-device (0x{STOCK_CONFIG_BASE:08X}..0x{FLASH_END-1:08X}, "
-        f"{FLASH_END-STOCK_CONFIG_BASE} bytes) before changing the layout. "
+        f"off-device (0x{RESERVED_BASE:08X}..0x{FLASH_END-1:08X}, "
+        f"{FLASH_END-RESERVED_BASE} bytes) before changing the layout. "
         "A bootloader backup does not include these pages. See docs/memory-map.md."
     )
     for name, start, end in regions:
-        if start < FLASH_END and end > STOCK_CONFIG_BASE:
+        if start < FLASH_END and end > RESERVED_BASE:
             return fail(f"BLOCKED: {name} slot overlaps reserved calibration/settings flash. {backup}")
 
     if app_base < FLASH_BASE or app_end > FLASH_END:
@@ -77,7 +77,7 @@ def main() -> int:
         )
     if sys.argv[1] == "--layout-only":
         for name, _, end in regions:
-            gap = STOCK_CONFIG_BASE - end
+            gap = RESERVED_BASE - end
             if 0 <= gap <= ERASE_PAGE_BYTES:
                 print(f"layout: WARNING: only {gap} bytes between {name} and the reserved pages. "
                       f"{backup}", file=sys.stderr)

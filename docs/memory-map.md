@@ -2,7 +2,7 @@
 
 The AT32F403A has 1 MiB of internal flash. The application shares it with the
 factory bootloader, a staging area used by the in-app updater, and the settings
-page.
+pages.
 
 | Region | `<HW4.0` | `HW4.0` |
 | --- | --- | --- |
@@ -10,9 +10,10 @@ page.
 | Application slot | `0x08008000`–`0x08040000` (224 KiB) | `0x08007000`–`0x08080000` (484 KiB) |
 | Update staging | `0x08040000`–`0x08078000` | `0x08080000`–`0x080F9000` |
 | Stock boot logo (BMP, end exclusive) | `0x080C0000`–`0x080E5848` | Same; overlaps the staging slot |
-| Spare (whole erase pages) | `0x08078000`–`0x080C0000`, `0x080E6000`–`0x080FF000` | `0x080F9000`–`0x080FF000` |
+| Spare (whole erase pages) | `0x08078000`–`0x080C0000`, `0x080E6000`–`0x080FE800` | `0x080F9000`–`0x080FE800` |
+| Settings journal B | `0x080FE800`–`0x080FF000` | `0x080FE800`–`0x080FF000` |
 | Stock config page (read only) | `0x080FF000`–`0x080FF800` | `0x080FF000`–`0x080FF800` |
-| Settings page | `0x080FF800`–`0x08100000` | `0x080FF800`–`0x08100000` |
+| Settings journal A | `0x080FF800`–`0x08100000` | `0x080FF800`–`0x08100000` |
 
 `APP_BASE`, `APP_FLASH_SIZE` and `FW_STAGE_BASE` in the Makefile set this per
 target; the build passes them to the code as `APP_BASE_ADDR`,
@@ -52,6 +53,17 @@ An invalid table leaves the existing defaults in use. Previously saved OpenScope
 settings are never backfilled. A new OpenScope baseline changes only the zero
 codes and their origin; slope and gain provenance is tracked separately per channel.
 
+## Settings recovery
+
+Starting with v2026.12.9, OpenScope appends complete settings snapshots to
+one journal page at a time. It verifies the payload and CRC32 by readback
+before writing the sequence number and commit marker. On startup it selects
+the newest committed snapshot with a valid CRC across both pages. When a
+page fills, the other page is erased first, preserving the last good copy.
+The intervening stock page is never written. Older signed settings on page A
+are still readable; the first new save after upgrading uses page B. Older
+firmware cannot read the new journal format.
+
 ## The flash is two banks
 
 Bank 1 covers `0x08000000`–`0x08080000`, bank 2 covers
@@ -70,8 +82,8 @@ further on:
 reports success and does nothing.** `EOP` is set, no error flag is raised, and
 only reading the target back shows that the flash never changed. Code that
 writes internal flash therefore has to pick the register set from the address --
-`FLASH_KEYR_OF()` and friends in `src/fw_update.c`, `flash_*_reg()` in
-`src/settings.c` -- and read back what it wrote.
+`FLASH_KEYR_OF()` and friends in `src/internal_flash.h` -- and read back
+what it wrote.
 
 Keeping the staging area inside a single bank is the other half of that:
 `tools/check_layout.py` fails the build when it straddles `0x08080000`, so a
@@ -80,12 +92,12 @@ reports success.
 
 ## Build-time checks
 
-**Before enlarging the application or update staging slot:** the last 4 KiB
-(`0x080FF000` through `0x080FFFFF`, inclusive) belong to the individual
-instrument. The first 2 KiB contain stock calibration; the second 2 KiB contain
-OpenScope settings, including any newer baseline. The bootloader export
-contains neither. Before reclaiming these pages, provide a migration that
-reads both pages while the old layout is still intact, keeps an off-device
+**Before enlarging the application or update staging slot:** the last 6 KiB
+(`0x080FE800` through `0x080FFFFF`, inclusive) belong to the individual
+instrument. The middle page contains stock calibration. The two outer pages
+contain OpenScope settings, including any newer baseline. The bootloader export
+contains none of them. Before reclaiming these pages, provide a migration that
+reads all three pages while the old layout is still intact, keeps an off-device
 backup for each instrument, and verifies that the values can be restored.
 Do not rely on the new application to take the first backup: staging its
 update can already erase the originals.
@@ -93,7 +105,7 @@ update can already erase the originals.
 `tools/check_layout.py` checks the configured slots before compilation, even
 in a reused build directory. At one erase page (2 KiB) of clearance or less
 it prints a backup warning; any overlap stops the build, even for a tiny image.
-Ending exactly at `0x080FF000` is safe: slot ends are exclusive.
+Ending exactly at `0x080FE800` is safe: slot ends are exclusive.
 
 The check runs again as part of the `.bin` rule. It refuses an image
 larger than its slot, an application slot that runs into the staging area,
