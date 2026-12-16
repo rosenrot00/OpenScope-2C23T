@@ -77,15 +77,10 @@ static uint16_t lorentz_sample(uint16_t phase) {
     return (uint16_t)(255u * g2 / (x2 + g2));
 }
 
-static void build_waveform(uint8_t enabled, uint8_t wave, uint8_t duty_percent, uint8_t amplitude_tenths_v) {
+static void build_waveform(uint8_t wave, uint8_t duty_percent, uint8_t amplitude_tenths_v) {
     uint32_t rng = 0x13579BDFu;
     uint16_t split;
     uint8_t full_scale;
-
-    if (!enabled) {
-        sample_buffer_fill(0);
-        return;
-    }
 
     if (wave >= SIGGEN_WAVE_COUNT) {
         wave = SIGGEN_WAVE_SINE;
@@ -227,6 +222,16 @@ static uint32_t tuning_word_for(uint32_t freq_hz) {
     return fpga_phase_increment(freq_hz);
 }
 
+static void write_timing(uint32_t word) {
+    fpga_write_generator_timing(word);
+    delay_ms(SIGGEN_TIMING_SETTLE_MS);
+}
+
+static void upload_samples(void) {
+    fpga_write_signal_buffer(sample_buffer, FPGA_SAMPLE_COUNT);
+    delay_ms(SIGGEN_BUFFER_SETTLE_MS);
+}
+
 void siggen_configure(uint8_t enabled, uint8_t wave, uint32_t freq_hz, uint8_t duty_percent, uint8_t amplitude_tenths_v) {
     uint8_t first_config;
     uint8_t timing_dirty;
@@ -269,22 +274,30 @@ void siggen_configure(uint8_t enabled, uint8_t wave, uint32_t freq_hz, uint8_t d
                               amplitude_tenths_v != last_amplitude_tenths_v));
 
     if (!enabled && (first_config || last_enabled)) {
-        build_waveform(0, wave, duty_percent, amplitude_tenths_v);
-        fpga_write_signal_buffer(sample_buffer, FPGA_SAMPLE_COUNT);
-        delay_ms(SIGGEN_BUFFER_SETTLE_MS);
+        sample_buffer_fill(0);
+        upload_samples();
+    }
+
+    uint32_t word = timing_dirty && enabled ? tuning_word_for(freq_hz) : 0;
+    uint32_t staged = word;
+    // Keep the phase at zero and the output low until the whole
+    // table is valid. A zero increment alone would freeze an arbitrary phase.
+    if (enabled && (first_config || !last_enabled)) {
+        staged |= FPGA_DDS_HOLD_PHASE;
     }
     if (timing_dirty) {
-        fpga_write_generator_timing(tuning_word_for(enabled ? freq_hz : 0u));
-        delay_ms(SIGGEN_TIMING_SETTLE_MS);
+        write_timing(staged);
     }
     if (buffer_dirty) {
-        build_waveform(enabled, wave, duty_percent, amplitude_tenths_v);
+        build_waveform(wave, duty_percent, amplitude_tenths_v);
     }
     // Reapply the cached sine table after a fixed-frequency retune, just as
     // selecting the sine again does. Sweep/FM use siggen_set_frequency().
     if (buffer_dirty || (enabled && timing_dirty && wave == SIGGEN_WAVE_SINE)) {
-        fpga_write_signal_buffer(sample_buffer, FPGA_SAMPLE_COUNT);
-        delay_ms(SIGGEN_BUFFER_SETTLE_MS);
+        upload_samples();
+    }
+    if (staged != word) {
+        write_timing(word);
     }
 
     last_enabled = enabled;
@@ -298,8 +311,7 @@ void siggen_set_frequency(uint32_t freq_hz) {
     if (last_enabled != 1u || freq_hz == last_freq_hz) {
         return;
     }
-    fpga_write_generator_timing(tuning_word_for(freq_hz));
-    delay_ms(SIGGEN_TIMING_SETTLE_MS);
+    write_timing(tuning_word_for(freq_hz));
     last_freq_hz = freq_hz;
 }
 

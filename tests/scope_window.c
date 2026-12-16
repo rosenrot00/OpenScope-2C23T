@@ -16,6 +16,7 @@ static void setup(void) {
     scope_h_pos = 0;
     scope_trigger_locked = 0;
     scope_trigger_offset = 0;
+    scope_crossing_q12 = -1;
     scope_auto_zero_active = 0;
     scope_frame_valid = 1;
     scope_ch_enabled[0] = 1;
@@ -80,6 +81,68 @@ static void test_sine_seam(void) {
     }
 }
 
+static void test_subsample_alignment(void) {
+    setup();
+    ui.scope_timebase = 0;
+    scope_trigger_locked = 1;
+    enum { anchor = 1024 };
+    for (unsigned source = 0; source < 2; ++source) {
+        ui.scope_trigger_source = source + 1;
+        for (unsigned falling = 0; falling < 2; ++falling) {
+            ui.scope_trigger_edge = falling;
+            for (int part = 1; part <= 3; ++part) {
+                int slope = falling ? -32 : 32;
+                // The other channel is deliberately one sample later.
+                for (int ch = 0; ch < 2; ++ch) {
+                    int edge = anchor + (ch != (int)source);
+                    scope_samples[2 * (edge-1) + ch] = 128 - part * slope;
+                    scope_samples[2 * edge + ch] = 128 + (4-part) * slope;
+                }
+                scope_crossing_q12 = scope_crossing_time(anchor);
+                assert(scope_crossing_q12 == (anchor-1) * SCOPE_PHASE_ONE + part * SCOPE_PHASE_ONE / 4);
+                for (int x = 0; x <= 240; ++x) {
+                    scope_h_pos = x - 120;
+                    scope_plot_window_t w = scope_plot_window();
+                    assert(scope_plot_raw(w, x, source, 240, 1) == 128);
+                    assert(w.start >= scope_yt_capture_guard());
+                    assert(w.start + w.count + !!w.phase < SCOPE_SAMPLE_COUNT - scope_yt_capture_guard());
+                    if (x == 120) {
+                        unsigned width = 10 * w.count;
+                        assert(scope_plot_raw(w, width/2+10, 1-source, width, 1) == 128);
+                        // At these fractional origins the two end pixels
+                        // interpolate adjacent pairs outside the raw gate.
+                        scope_measure_gate = MEAS_SCREEN;
+                        scope_signal_t screen = scope_gated_signal(source);
+                        assert(screen.start == w.start + 1 && screen.count == w.count);
+                        scope_measure_gate = MEAS_CURSORS;
+                        scope_cursor_x[0] = 170;
+                        scope_cursor_x[1] = 85;
+                        scope_signal_t middle = scope_gated_signal(source);
+                        assert(middle.start == w.start + w.count/3 + 1);
+                        assert(middle.count == w.count/3);
+                        scope_measure_gate = MEAS_RECORD;
+                    }
+                }
+            }
+        }
+    }
+    assert(scope_crossing_time(0) == -1 && scope_crossing_time(SCOPE_SAMPLE_COUNT) == -1);
+    memset(scope_samples, 128, sizeof(scope_samples));
+    assert(scope_crossing_time(anchor) == -1);
+    scope_samples[2*anchor+1] = 200;
+    assert(scope_crossing_time(anchor) == -1); // wrong direction
+    scope_trigger_locked = 0;
+    assert(!scope_plot_window().phase);
+    scope_trigger_locked = 1;
+    unsigned guard = scope_yt_capture_guard();
+    for (int right = 0; right <= 1; ++right) {
+        scope_crossing_q12 = right ? (SCOPE_SAMPLE_COUNT-1-guard) * SCOPE_PHASE_ONE : guard * SCOPE_PHASE_ONE;
+        scope_h_pos = right ? -120 : 120;
+        scope_plot_window_t w = scope_plot_window();
+        assert(!w.phase && w.start == (right ? SCOPE_SAMPLE_COUNT-1-guard-w.count : guard));
+    }
+}
+
 static void test_incomplete_trigger_windows(void) {
     setup();
     for (uint16_t i = 0; i < SCOPE_SAMPLE_COUNT; ++i) {
@@ -138,7 +201,7 @@ static void test_window_bounds(void) {
         ui.scope_timebase = timebase;
         uint16_t visible = scope_visible_sample_count();
         uint16_t guard = HW_TARGET_HW40 && timebase < SCOPE_SLOW_ROLL_TIMEBASE_START ? 2u : 0u;
-        uint16_t right = HW_TARGET_HW40 && timebase < 3u ? visible : visible - 1u;
+        uint16_t right = timebase < 3u ? visible : visible - 1u;
         for (int16_t pos = -SCOPE_H_POS_LIMIT; pos <= SCOPE_H_POS_LIMIT; ++pos) {
             scope_h_pos = pos;
             scope_trigger_locked = 0;
@@ -263,10 +326,12 @@ int main(void) {
     w = scope_plot_window();
     scope_samples[2u * (HW_TARGET_HW40 ? 2045u : 2047u)] = 37;
     assert(scope_plot_raw(w, 300, 0, 300, 1) == 37);
+    assert(scope_plot_raw(w, 299, 0, 299, 0) == 37); // USB includes the same endpoint.
     assert(scope_mv_to_pixels(1000, 1000, 190) == 24);
     assert(scope_mv_to_pixels(-1000, 1000, 190) == -24);
     assert(scope_mv_to_pixels(4000, 1000, 190) == 95);
     test_sine_seam();
+    test_subsample_alignment();
     test_incomplete_trigger_windows();
     test_auto_sweep();
     test_window_bounds();

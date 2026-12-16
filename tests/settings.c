@@ -290,6 +290,9 @@ static void test_journal(void) {
     next.siggen_amp_tenths_v = 7;
     next.scope_bias[0][0] = 1745;
     next.siggen_freq_hz = 1234;
+    next.scope_measure_param = 12;
+    next.scope_measure_mask[0] = 0x154f;
+    next.scope_measure_mask[1] = 0x0ab2;
 
     for (unsigned rotate = 0; rotate < 2; ++rotate) {
         if (rotate) {

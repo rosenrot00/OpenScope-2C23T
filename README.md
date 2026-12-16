@@ -18,18 +18,26 @@ These images come from the firmware's own 320×240 renderer (`make screenshots`)
 
 ## What This Adds
 
-In addition to the stock multimeter, oscilloscope, and signal generator functions, this firmware adds:
+These features extend the stock multimeter, oscilloscope, and signal generator.
+
+**★ Only available on `<HW4`. Not yet on HW4, testers needed.**
 
 - **Extended signal-generator waveforms:** sine, square, triangle, sawtooth, half wave, full wave, noise, DC, positive/reverse step, exponential rise/fall, multi-audio, sinker pulse, Lorentz, and arbitrary CSV waveforms.
-- **True RMS oscilloscope measurement** based on captured samples instead of the simplified stock-style approximation.
+- **Oscilloscope measurements:** choose up to eight readings per channel, including true RMS, AC RMS, period, duty cycle, pulse widths and rise/fall times.
+- **Measurement windows:** measure the full recording, the visible screen or the interval between the two time cursors, even during HOLD.
+- **Sub-sample trigger alignment:** steadier edges at fast timebases without changing the recorded samples.
+- **ROLL history:** changing V/div keeps earlier samples at their original voltage. Missed samples and settling gaps are left blank instead of joining unrelated points.
+- **FPGA hardware trigger ★:** AUTO, NORM and SINGLE use the hardware trigger at up to 50 MS/s. HW4 uses software triggering.
+- **Adaptive sampling ★:** the scope adjusts the sample rate to fit the timebase and trigger position.
+- **Single-channel capture ★:** turn one channel off to record 4,096 samples on the other instead of 2,048 per channel.
+- **FPGA Peak Detect ★:** spot short pulses that would otherwise fall between stored samples at 50 µs/div through 20 ms/div. See [Oscilloscope Capture](#oscilloscope-capture).
 - **Oscilloscope Analytical / Math menu** opened by long-pressing `CH1`, with channel math, XY mode, trace hiding, FFT, and Bode plot tools.
-- **FFT spectrum view** with selectable window functions plus normal, averaging, and max-hold displays.
+- **Adaptive FFT spectrum:** selectable windows, averaging and max hold. Both hardware versions support up to 2,048 FFT points. Single-channel capture raises the limit to **4,096 points ★**.
 - **Signal-generator sweep and FM menu** opened by long-pressing `CH1`, with linear/logarithmic sweeps and sine, triangle, or square frequency modulation.
 - **Arbitrary waveform playback from CSV files** stored on the device's USB drive. See the ready-to-use [sine](examples/sine.csv) and [action-potential](https://github.com/user-attachments/files/29925821/HH.csv) examples.
 - **Modern interface** for every screen: a flat dark theme with rounded cards, anti-aliased Inter type, Lucide-style icons, proper unit symbols (Ω, µ, °C) and one colour per tool. See [Interface](#interface).
 - **Multimeter screen** with a large reading, a bar graph against the meter's current range (centred on zero in REL mode), a MIN / AVG / MAX row, and a dedicated live-wire card.
 - **Improved oscilloscope controls** with channel menus, trigger setup, move/cursor/measurement menus, rolling display, and clearer scale/readout handling.
-- **Oscilloscope hardware trigger:** On hardware revisions below 4.0 (`<HW4`), AUTO, NORM and SINGLE use the FPGA hardware trigger at up to 50 MS/s. HW4 still uses the software trigger; hardware triggering on HW4 needs testing.
 - **Oscilloscope quick controls:** While running in the main scope view, Left/Right adjusts time/div and Up/Down adjusts V/div for the highlighted channel. A short press of `AUTO` centers the 0 V marker when only one channel is enabled. Both channel traces use a one-pixel stroke in Y-T and Roll.
 - **Capture zoom:** In Y-T mode, use Left/Right during HOLD or after a SINGLE capture to inspect the stored samples. Zoom is limited to the recorded buffer. Press Play to resume at the original timebase. Rolling captures stay frozen at their original scale.
 - **Free-running acquisition:** press **TRIGGER**, then use **Up/Down** on **Mode** to select **FREE**. Unlike AUTO, FREE shows each finished acquisition without waiting for an edge. Switching back restores the previous source, edge and level. **Play** starts or holds acquisition without changing the selected trigger or cursor setting.
@@ -72,6 +80,14 @@ Every tool uses one visual language: a status bar (tool name, USB, charging and 
 
 - **Rendering every screen on a PC:** `make preview` writes the exact framebuffers to `build/preview/`, and `make screenshots` refreshes `docs/screenshots/` (needs Python with Pillow).
 
+## Oscilloscope Capture
+
+**Measurement windows:** Press `MEAS` and use Up/Down on the rightmost field to select `Record`, `Screen`, `T1-T2` or `OFF`. In `T1-T2`, use `CURSOR` to move the time cursors. A dash means there is not enough data for that reading. Live readings refresh up to four times per second independently of the traces. HOLD and SINGLE show the stopped record immediately.
+
+**Single-channel capture ★:** In Y-T Sample mode, turn one channel OFF in its channel menu. Hiding a trace does not turn off its channel. The extra memory doubles the record length, not the 50 MS/s maximum sample rate.
+
+**Peak Detect ★:** Long-press `CH1`, select **Acquisition** and use Left/Right to switch from **Sample** to **Peak Detect**. The FPGA saves the minimum and maximum of each interval. Only Vmin, Vmax and Vpp are available from this envelope. Trigger mode is independent. **Peak (idle)** means the scope is using ordinary samples outside the supported timebases or for analysis. Power-up defaults to Sample.
+
 ## FFT Spectrum
 
 The oscilloscope includes an FFT spectrum view for inspecting the dominant frequency and harmonic content of the captured signal.
@@ -82,10 +98,12 @@ To open it:
 2. Long-press `CH1` to open the `Analytical / Math` menu.
 3. Use the up/down arrow keys to move through the menu items.
 4. Use the left/right arrow keys to change the selected item.
-5. Set `FFT MODE` to `CH1 ENABLED` or `CH2 ENABLED`.
+5. Set `Plot` to `FFT CH1` or `FFT CH2` for an enabled input.
 6. Press the center `OK/HOLD` button or `MENU` to close the menu.
 
-Use the regular oscilloscope channel, voltage/div, and time/div controls to adjust the captured signal before viewing the spectrum.
+The FFT uses the consecutive raw samples in the visible time window, not a resampled display trace. It rounds the transform length up to a power of two (minimum 256), filling the rest with zeros. Padding does not add measured data. For example, at 10 µs/div with a centered trigger on `<HW4`, a single channel provides 3,600 visible samples for a 4,096-point FFT ★.
+
+Use a longer time window to distinguish closely spaced frequencies, or a shorter one to see higher frequencies. The scale and cursors follow the actual sample rate. Each column shows its strongest bin; the peak readout uses the bin frequency, not the pixel position. The Bode sweep uses a separate 256-point phase measurement.
 
 Screenshots of the FFT view can be added here.
 
@@ -125,8 +143,8 @@ make release
 
 Output files:
 
-- `dist/F2C23T-v2026.12.9-08008000.bin`
-- `dist/F2C23T-v2026.12.9-HW4.0-08007000.bin`
+- `dist/F2C23T-v2026.12.10-08008000.bin`
+- `dist/F2C23T-v2026.12.10-HW4.0-08007000.bin`
 
 Each image is checked against the flash layout it was built for, and the build
 fails if it does not fit its slot, if it would overlap the update staging area
@@ -165,8 +183,8 @@ This function never erases or programs the MCU's internal flash and never change
 
 Download the correct `.bin` file from the release assets:
 
-- Use `F2C23T-v2026.12.9-08008000.bin` if your device did **not** already have firmware `2.1.0` installed.
-- Use `F2C23T-v2026.12.9-HW4.0-08007000.bin` if your device already came with, or was already running, firmware `2.1.0`.
+- Use `F2C23T-v2026.12.10-08008000.bin` if your device did **not** already have firmware `2.1.0` installed.
+- Use `F2C23T-v2026.12.10-HW4.0-08007000.bin` if your device already came with, or was already running, firmware `2.1.0`.
 
 When upgrading to v2026.11.4, saved settings and user calibration from older OpenScope builds are not carried over. The new settings signature prevents data from another firmware from being interpreted as OpenScope settings.
 
@@ -233,7 +251,7 @@ The running firmware and update status can also be read over the USB serial
 port. A staging error stays available until the next update attempt or restart:
 
 ```
-VER?  ->  $VER,v2026.12.9,HW4.0
+VER?  ->  $VER,v2026.12.10,HW4.0
 UPD?  ->  $UPD,<state>,<error>,<bytes staged>,<expected size>
 ```
 

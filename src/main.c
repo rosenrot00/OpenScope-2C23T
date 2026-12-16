@@ -260,6 +260,9 @@ int main(void) {
 #if !HW_TARGET_HW40
             lcd_service_pending_rows();
 #endif
+#if LEGACY_RING_TRIGGER && SCOPE_HW_CAPTURE
+            if (ui_scope_idle()) break;
+#endif
             now = board_millis();
             dmm_beep_service(now - last_beep);
             last_beep = now;

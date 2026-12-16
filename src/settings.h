@@ -19,7 +19,13 @@ enum {
     SETTINGS_SCOPE_DISPLAY_COUNT = 3,
     SETTINGS_SCOPE_CURSOR_COUNT = 3,
     SETTINGS_SCOPE_TRIGGER_COUNT = 4,
-    SETTINGS_SCOPE_MEASURE_COUNT = 6,
+    SETTINGS_SCOPE_MEASURE_COUNT = 13,
+#if LEGACY_RING_TRIGGER
+    SETTINGS_SCOPE_ANALYSIS_ROWS = 7,
+#else
+    SETTINGS_SCOPE_ANALYSIS_ROWS = 6,
+#endif
+    SETTINGS_SCOPE_MAX_READOUTS = 8,
     SETTINGS_SIGGEN_WAVE_COUNT = 16,
     SETTINGS_SIGGEN_PARAM_COUNT = 4,
     SETTINGS_SIGGEN_FREQ_UNIT_COUNT = 3,
@@ -67,7 +73,7 @@ typedef struct {
     uint8_t scope_vdiv[SETTINGS_SCOPE_CHANNEL_COUNT];
     uint8_t scope_coupling_dc[SETTINGS_SCOPE_CHANNEL_COUNT];
     int8_t scope_ch_pos[SETTINGS_SCOPE_CHANNEL_COUNT];
-    uint8_t scope_measure_mask[SETTINGS_SCOPE_CHANNEL_COUNT];
+    uint16_t scope_measure_mask[SETTINGS_SCOPE_CHANNEL_COUNT];
     int8_t scope_h_value_pos;
     uint8_t scope_h_value_timebase;
     uint8_t siggen_wave;

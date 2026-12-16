@@ -1,8 +1,16 @@
 """Generate the flash representation of a configuration image (128-byte packets)."""
+import hashlib
 import re
 import sys
 from itertools import groupby
 from pathlib import Path
+
+
+# Both images must implement the DDS hold bit expected by the MCU.
+IMAGE_SHA256 = {
+    "fpga_bitstream.c": "d66b18edced07b1696b73d192738ca6208f82005a136be8d36912c4bc1024b38",
+    "fpga_bitstream_hw4.c": "b4111c6dd9a6e40d6c477accc5d9ff63cd8e1d102415d103644caa393dd3095d",
+}
 
 
 def pack(data):
@@ -41,6 +49,8 @@ def read_image(path):
     size = re.search(r"fpga_bitstream_len\s*=\s*(\d+)\s*;", source)
     if size and int(size[1]) != len(raw):
         raise ValueError(f"wrong array length in {path}")
+    if hashlib.sha256(raw).hexdigest() != IMAGE_SHA256.get(path.name):
+        raise ValueError(f"unexpected FPGA image in {path}")
     return raw
 
 

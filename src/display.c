@@ -428,19 +428,12 @@ static uint8_t lcd_dma_write_words_sync(const uint16_t *src, uint16_t words) {
 }
 
 #if LCD_USE_FRAMEBUFFER
-#if LEGACY_RING_TRIGGER && SCOPE_RATE_PROBE
-static uint32_t panel_pixels_sent;
-uint32_t lcd_bench_pixel_count(void) { return panel_pixels_sent; }
-#endif
 static void frame_flush_words(const uint16_t *src, uint32_t words) {
     while (words) {
         uint16_t chunk = words > 65535u ? 65535u : (uint16_t)words;
         if (!lcd_dma_write_words_sync(src, chunk)) {
             return;
         }
-#if LEGACY_RING_TRIGGER && SCOPE_RATE_PROBE
-        panel_pixels_sent += chunk;
-#endif
         src += chunk;
         words -= chunk;
     }

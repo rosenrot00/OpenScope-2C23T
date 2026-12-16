@@ -1,3 +1,6 @@
+#if !HW_TARGET_HW40
+#define LEGACY_RING_TRIGGER 1
+#endif
 #include "../src/hw.h"
 #include "../src/scope_timer.h"
 #include "../src/fpga.h"
@@ -11,34 +14,35 @@ static uint8_t transmitted[32];
 static unsigned transmitted_count;
 #if !HW_TARGET_HW40
 static unsigned record_arm, arm_edges, refuse_starts, ready_checks;
-static unsigned record_read, read_events;
+static unsigned record_read, read_events, burst_accesses;
+static uint32_t roll_data;
 static struct { uint32_t pins, cs, tick; } read_log[16];
-static uint32_t cycles, arm_at[4], arm_pins[4];
+static uint32_t cycles, arm_at[5], arm_pins[5];
+static unsigned shifted, shift_word, selected_source;
 
 uint32_t board_cycle_counter_read(void) { return cycles++; }
 
 #endif
 #if HW_TARGET_HW40
-static unsigned reading, rx_bytes, read_edges, counter_accesses;
+static unsigned reading, rx_bytes, read_edges;
 static unsigned interrupt_on_write, blocked_interrupts;
-static uint32_t fake_count, fake_data;
+static uint32_t fake_data;
 #endif
 
 static volatile uint32_t *mock_register(uint32_t address) {
-#if HW_TARGET_HW40
-    if (address == TMR7_BASE + 0x24u) {
-        assert(reading);
-        ++counter_accesses;
-        ++fake_count; // A tick elapsed by the first read after clearing CNT.
-        return &fake_count;
+#if !HW_TARGET_HW40
+    if (record_read && read_events == 7 && address == SPI3_BASE + 12u) {
+        // SPI_DT is written once then read once per byte with CS held low.
+        static const uint8_t bytes[] = {0xab, 0xab, 0xad, 0x80};
+        assert(burst_accesses < sizeof(bytes)*2u);
+        roll_data = bytes[burst_accesses++ / 2u];
+        return &roll_data;
     }
+#endif
+#if HW_TARGET_HW40
+    assert(address != TMR7_BASE + 0x24u);
     if (reading && address == GPIOC_BASE + 8u) {
         assert(read_edges == 2u * (rx_bytes + 1u));
-#if HW4_PB3_STOCK_READ
-        assert(counter_accesses == 4u * (rx_bytes + 1u));
-#else
-        assert(!counter_accesses);
-#endif
         fake_data = (rx_bytes ^ (rx_bytes >> 8)) | 0xfe00u;
         ++rx_bytes;
         return &fake_data;
@@ -56,6 +60,11 @@ static volatile uint32_t *mock_register(uint32_t address) {
 #define REG32(address) (*mock_register(address))
 
 #if !HW_TARGET_HW40
+void delay_ms(uint32_t ms) {
+    assert(ms && (GPIO_ODR(GPIOC_BASE) & 5u) == 5u);
+    selected_source = (GPIO_ODR(GPIOC_BASE) >> 1) & 1u;
+}
+
 static void observe_arm(uint32_t base) {
     if (record_read) {
         assert(read_events < sizeof(read_log) / sizeof(read_log[0]));
@@ -64,7 +73,7 @@ static void observe_arm(uint32_t base) {
         read_log[read_events++].tick = cycles;
     }
     if (!record_arm) return;
-    assert(base == GPIOC_BASE && arm_edges < 4);
+    assert(base == GPIOC_BASE && arm_edges < 5);
     arm_pins[arm_edges] = GPIO_ODR(GPIOC_BASE);
     arm_at[arm_edges++] = cycles;
 }
@@ -76,9 +85,6 @@ static void mock_gpio_set(uint32_t base, uint32_t mask) {
     if (base == GPIOB_BASE && mask == (1u << 3)) {
         if (reading) {
             assert(read_edges++ == 2u * rx_bytes + 1u);
-#if HW4_PB3_STOCK_READ
-            assert(counter_accesses == 4u * rx_bytes + 2u);
-#endif
             return;
         }
         if (interrupt_on_write) {
@@ -95,6 +101,10 @@ static void mock_gpio_set(uint32_t base, uint32_t mask) {
     }
 #else
     observe_arm(base);
+    if (base == GPIOC_BASE && mask == 4u && (GPIO_ODR(base) & 1u)) {
+        shift_word = (shift_word << 1) | ((GPIO_ODR(base) >> 1) & 1u);
+        ++shifted;
+    }
     if (base == GPIOA_BASE && mask == (1u << 15)) {
         assert(transmitted_count < sizeof(transmitted));
         transmitted[transmitted_count++] = (uint8_t)SPI_DT(SPI3_BASE);
@@ -147,7 +157,7 @@ static void assert_frame(uint32_t word, uint32_t span) {
 #if HW_TARGET_HW40
     for (unsigned i = 0; i < 8; ++i) assert(transmitted[8 + i] == i);
 #else
-    assert(transmitted[0] == 0);
+    assert(transmitted[0] == transmitted[1]); // strobe must precharge the tuning MSB
 #endif
     transmitted_count = 0;
 }
@@ -180,14 +190,78 @@ static void test_roll_clock(void) {
     }
 }
 
+#if !HW_TARGET_HW40
+static void test_capture_dma(void) {
+    uint8_t frame[FPGA_SCOPE_BUFFER_BYTES];
+    const uint32_t both = SPI_STS_TXE | SPI_STS_RXNE;
+    const uint32_t cs = 1u << 15;
+    SPI_STS(SPI3_BASE) = both;
+    GPIO_ODR(GPIOA_BASE) = cs;
+    GPIO_ODR(GPIOC_BASE) = 0u;
+    fpga_ready_flag = 1;
+    assert(!fpga_capture_prefetch(frame, sizeof(frame)));
+    assert(capture.state == RX_IDLE); // Not READY.
+    GPIO_IDR(GPIOC_BASE) = 8u;
+    REG32(RX_CH) = 1;
+    assert(!fpga_capture_read(frame, sizeof(frame)));
+    assert(REG32(RX_CH) == 1 && !SPI_CTRL2(SPI3_BASE) && !transmitted_count);
+    REG32(RX_CH) = 0;
+
+    for (unsigned skip = 0; skip <= 1; ++skip) {
+        uint16_t len = sizeof(frame) - skip;
+        uint8_t *dst = frame + skip;
+        REG32(DMA2_BASE) = 0; // The mock doesn't implement write-one-to-clear.
+        RCC_AHBENR = skip ? 3u : 1u;
+        assert(!fpga_capture_prefetch(dst, len));
+        assert(capture.state == RX_ACTIVE && SPI_CTRL2(SPI3_BASE) == 3u);
+        assert((GPIO_ODR(GPIOC_BASE) & 7u) == 2 && !(GPIO_ODR(GPIOA_BASE) & cs));
+        assert(REG32(RX_CH) == 0x3181 && REG32(TX_CH) == 0x2111);
+        assert(REG32(RX_CH+4) == len && REG32(TX_CH+4) == len);
+        assert(REG32(RX_CH+12) == (uint32_t)(uintptr_t)dst);
+        REG32(DMA2_BASE) = DMA_BOTH_COMPLETE;
+        REG32(TX_CH+4) = 0;
+        assert(!fpga_capture_prefetch(dst, len));
+        assert(capture.state == RX_ACTIVE);
+        REG32(RX_CH+4) = 0;
+        SPI_STS(SPI3_BASE) |= SPI_STS_BSY;
+        assert(!fpga_capture_prefetch(dst, len));
+        assert(capture.state == RX_ACTIVE);
+        SPI_STS(SPI3_BASE) = both;
+        assert(fpga_capture_prefetch(dst, len));
+        assert(capture.state == RX_COMPLETE && !SPI_CTRL2(SPI3_BASE));
+        assert((GPIO_ODR(GPIOA_BASE) & cs) && !(GPIO_ODR(GPIOC_BASE) & 7u));
+        assert(RCC_AHBENR == (skip ? 3u : 1u));
+        assert(fpga_capture_read(dst, len) && capture.state == RX_IDLE);
+        assert(transmitted_count == 2); // Strobe and one continuous burst.
+        transmitted_count = 0;
+    }
+
+    for (unsigned fault = 0; fault < 4; ++fault) {
+        REG32(DMA2_BASE) = 0;
+        SPI_STS(SPI3_BASE) = both;
+        TMR_CNT(TMR2_BASE) = UINT32_MAX - 100u;
+        fpga_capture_prefetch(frame, sizeof(frame));
+        assert(capture.state == RX_ACTIVE);
+        if (fault == 0) REG32(DMA2_BASE) = 8u;
+        if (fault == 1) SPI_STS(SPI3_BASE) |= 0x40u;
+        if (fault == 2) TMR_CNT(TMR2_BASE) += DMA_TIMEOUT_US;
+        if (fault == 3) fpga_capture_discard();
+        else {
+            assert(fpga_capture_prefetch(frame, sizeof(frame)));
+            assert(!fpga_capture_read(frame, sizeof(frame)));
+        }
+        assert(capture.state == RX_IDLE && !SPI_CTRL2(SPI3_BASE));
+        assert(!REG32(RX_CH) && !REG32(TX_CH) && REG32(DMA2_BASE+4) == 0xff);
+        assert((GPIO_ODR(GPIOA_BASE) & cs) && !(GPIO_ODR(GPIOC_BASE) & 7u));
+    }
+    transmitted_count = 0;
+    GPIO_IDR(GPIOC_BASE) = 0;
+}
+#endif
+
 int main(void) {
     test_roll_clock();
 #if HW_TARGET_HW40
-#if HW4_PB3_STOCK_READ
-    fpga_hw4_read_timer_init();
-    assert((RCC_APB1ENR & (1u << 5)) && TMR_PR(TMR7_BASE) == 65535u &&
-           TMR_PSC(TMR7_BASE) == 239u && TMR_CTRL1(TMR7_BASE) == 1u && !TMR_IDEN(TMR7_BASE));
-#endif
     uint8_t frame[FPGA_SCOPE_BUFFER_BYTES];
     reading = 1;
     assert(fpga_capture_read(frame, sizeof(frame)));
@@ -202,13 +276,32 @@ int main(void) {
         GPIO_ODR(GPIOC_BASE) = 2u;
         cycles = UINT32_MAX - 50u;
         roll_strobe_cycles = mhz;
+        for (unsigned layout = 0; layout < 3; ++layout) {
+            unsigned peak = layout == 1, mono = layout == 2;
+            unsigned flags = (mono ? 0u : 2048u) | (peak ? 0u : 1024u);
+            for (unsigned source = 0; source < 2; ++source) {
+                shifted = shift_word = 0;
+                fpga_ring_select(source, 173, 1, 0, peak, mono);
+                fpga_capture_latch();
+                unsigned word = flags | 512u | (173u << 1);
+                assert(shifted == 12 && shift_word == word && selected_source == source);
+                shifted = shift_word = 0;
+                fpga_ring_select(source, 0, 0, 1, peak, mono);
+                fpga_capture_latch();
+                assert(shifted == 12 && shift_word == (flags | 1u) && selected_source == (mono && source));
+            }
+        }
+        shifted = shift_word = 0;
+        fpga_legacy_roll_arm();
+        assert(shifted == 12 && shift_word == 4095);
+        shifted = 0;
         arm_edges = 0;
         record_arm = 1;
         fpga_legacy_roll_arm();
         record_arm = 0;
-        assert(arm_edges == 4 && arm_pins[0] == 3 && arm_pins[1] == 7 &&
-               arm_pins[2] == 3 && arm_pins[3] == 2);
-        for (unsigned i = 1; i < 4; ++i) assert(arm_at[i] - arm_at[i-1] >= mhz);
+        assert(shifted == 1 && arm_edges == 5 && arm_pins[0] == 2 && arm_pins[1] == 3 &&
+               arm_pins[2] == 7 && arm_pins[3] == 3 && arm_pins[4] == 2);
+        for (unsigned i = 2; i < 5; ++i) assert(arm_at[i] - arm_at[i-1] >= mhz);
     }
     refuse_starts = 2;
     ready_checks = 0;
@@ -229,8 +322,9 @@ int main(void) {
     record_read = 1;
     assert(fpga_capture_read_slow_point(unmodified));
     record_read = 0;
-    const uint8_t pins[] = {0,2,6,6,6,2,2,2,2,2,3,7,3,2};
-    const uint8_t cs[] =   {1,1,1,0,1,1,0,1,0,1,1,1,1,1};
+    assert(burst_accesses == 8 && unmodified[0] == 0xad && unmodified[1] == 0x80);
+    const uint8_t pins[] = {0,2,6,6,6,2,2,2,2,3,7,3,2};
+    const uint8_t cs[] =   {1,1,1,0,1,1,0,1,1,1,1,1,1};
     assert(read_events == sizeof(pins));
     for (unsigned i = 0; i < read_events; ++i)
         assert(read_log[i].pins == pins[i] && read_log[i].cs == cs[i]);
@@ -239,20 +333,33 @@ int main(void) {
         unsigned j = guarded[i];
         assert(read_log[j].tick - read_log[j-1].tick >= roll_strobe_cycles);
     }
-    assert(read_log[10].tick - read_log[9].tick >= 25u * roll_strobe_cycles);
+    assert(read_log[8].tick - read_log[7].tick >= 25u * roll_strobe_cycles);
     transmitted_count = 0;
     fpga_clock_select_legacy(8u | (3u << 16) | (11u << 18) | (3u << 29)); // 240 MHz
     assert(FPGA_ADC_TICK_NS == 20u && fpga_phase_increment(1000) == 42950u);
     fpga_clock_select_legacy(8u | (3u << 16) | (15u << 18) | (2u << 29)); // 192 MHz
     assert(FPGA_ADC_TICK_NS == 25u && fpga_phase_increment(1000) == 53687u);
+    test_capture_dma();
 #endif
     uint32_t ref = HW_TARGET_HW40 ? 100000000u : 80000000u;
     for (uint32_t hz = 0; hz <= 2000000u; hz += 25u) {
         uint32_t expected = (uint32_t)((((uint64_t)hz << 32) + ref / 2u) / ref);
         uint32_t actual = fpga_phase_increment(hz);
+        assert(!(actual & FPGA_DDS_HOLD_PHASE));
         assert(actual + 1u >= expected && actual <= expected + 1u);
     }
     SPI_STS(SPI3_BASE) = 2;
+    uint32_t square = fpga_phase_increment(500000);
+    assert(square >> 24);
+    fpga_write_generator_timing(square | FPGA_DDS_HOLD_PHASE);
+    assert_frame(square | FPGA_DDS_HOLD_PHASE, FPGA_SAMPLE_COUNT);
+#if HW_TARGET_HW40
+    // A ROLL rearm between the upload and release must preserve the hold.
+    fpga_capture_latch();
+    assert_frame(square | FPGA_DDS_HOLD_PHASE, FPGA_SAMPLE_COUNT);
+#endif
+    fpga_write_generator_timing(square);
+    assert_frame(square, FPGA_SAMPLE_COUNT);
     fpga_write_generator_timing(42950);
     assert_frame(42950, FPGA_SAMPLE_COUNT);
 #if HW_TARGET_HW40

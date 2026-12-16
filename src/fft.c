@@ -5,7 +5,13 @@ typedef struct {
     float imag;
 } complex_t;
 
-static complex_t fft_work[FFT_SIZE];
+typedef struct { int16_t real, imag; } packed_pair_t;
+
+// Bode's complex phase measurement and the scope spectrum never run concurrently.
+static union {
+    complex_t bode[FFT_SIZE];
+    packed_pair_t adc[FFT_ADC_MAX / 2u];
+} work;
 
 #define FFT_PI_RAD 3.14159265f
 #define FFT_TWO_PI_RAD 6.2831853f
@@ -113,36 +119,129 @@ static float fft_window_gain(uint8_t window_type, uint16_t count) {
     return (float)count;
 }
 
+// Re-seed the phase periodically to bound drift. One rotation per twiddle,
+// not per butterfly, and no table in flash.
+static complex_t fft_phase(float angle) {
+    return (complex_t){local_cos(angle), local_sin(angle)};
+}
+
+static complex_t fft_rotate(complex_t v, complex_t step) {
+    return (complex_t){v.real * step.real - v.imag * step.imag,
+                       v.imag * step.real + v.real * step.imag};
+}
+
+static int32_t fft_round(float x) {
+    return (int32_t)(x < 0 ? x - 0.5f : x + 0.5f);
+}
+
+static float fft_window_weight(uint8_t window, float c) {
+    if (window == 0) return 0.5f - 0.5f * c;
+    if (window == 1) return 0.54f - 0.46f * c;
+    if (window == 2) return 0.34f - 0.5f * c + 0.16f * c * c;
+    return 1.0f;
+}
+
+// Pack even and odd real samples into a half-length complex transform.
+// A peak input of 2^14 leaves room for sqrt(2) in each complex pair.
+// Dividing each butterfly by two bounds every stage, even at full scale.
+static void fft_packed_transform(unsigned pairs) {
+    for (unsigned half = 1; half < pairs; half <<= 1) {
+        float angle = -FFT_PI_RAD / half;
+        complex_t step = fft_phase(angle), w = {1, 0};
+        for (unsigned j = 0; j < half; ++j) {
+            if (j && !(j & 63u)) w = fft_phase(j * angle);
+            // Q15 coefficients in 32-bit registers can represent +1 exactly.
+            // The final shift combines rounding, Q15 conversion and /2.
+            const int32_t c = fft_round(w.real * 32768.0f);
+            const int32_t s = fft_round(w.imag * 32768.0f);
+            for (unsigned i = j; i < pairs; i += 2u * half) {
+                packed_pair_t a = work.adc[i], b = work.adc[i + half];
+                int32_t r = c * b.real - s * b.imag;
+                int32_t im = c * b.imag + s * b.real;
+                int32_t ar = (a.real + 1) * 32768, ai = (a.imag + 1) * 32768;
+                work.adc[i] = (packed_pair_t){(ar + r) >> 16, (ai + im) >> 16};
+                work.adc[i + half] = (packed_pair_t){(ar - r) >> 16, (ai - im) >> 16};
+            }
+            w = fft_rotate(w, step);
+        }
+    }
+}
+
+uint16_t compute_adc_spectrum(const uint8_t *first, uint16_t count, unsigned stride,
+                              uint8_t window, fft_peak_t *peaks, unsigned columns) {
+    if (!first || !stride || !peaks || !columns || count < 2u || count > FFT_ADC_MAX) return 0;
+    unsigned n = FFT_SIZE;
+    while (n < count) n <<= 1;
+    unsigned pairs = n / 2u;
+    unsigned sum = 0, lo = 255, hi = 0;
+    for (unsigned x = 0; x < columns; ++x) peaks[x] = (fft_peak_t){0};
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned code = first[i * stride];
+        sum += code;
+        if (code < lo) lo = code;
+        if (code > hi) hi = code;
+    }
+    if (lo == hi) return n;
+    float mean = (float)sum / count;
+    float extent = mean - lo > hi - mean ? mean - lo : hi - mean;
+    float scale = 16384.0f / extent;
+    if (count < 4u) window = 3u;
+    float angle = FFT_TWO_PI_RAD / (count - 1u);
+    complex_t step = fft_phase(angle), w = {1, 0};
+    // Direct bit-reversed load, no copy, resampling, or windowing of padding.
+    for (unsigned i = 0, rev = 0; i < n; i += 2) {
+        int16_t a = 0, b = 0;
+        if (i < count) {
+            if (i && !(i & 63u)) w = fft_phase(i * angle);
+            a = fft_round((first[i * stride] - mean) * scale * fft_window_weight(window, w.real));
+            w = fft_rotate(w, step);
+            if (i + 1u < count)
+                b = fft_round((first[(i + 1u) * stride] - mean) * scale * fft_window_weight(window, w.real));
+            w = fft_rotate(w, step);
+        }
+        work.adc[rev] = (packed_pair_t){a, b};
+        unsigned bit = pairs / 2u;
+        while (rev & bit) { rev ^= bit; bit >>= 1; }
+        rev |= bit;
+    }
+    fft_packed_transform(pairs);
+
+    // Recover X[k] from Z[k] and conj(Z[M-k]) and reduce power before sqrt.
+    angle = -FFT_PI_RAD / pairs;
+    step = w = fft_phase(angle);
+    for (unsigned k = 1; k < pairs; ++k) {
+        if (!(k & 63u)) w = fft_phase(k * angle);
+        packed_pair_t a = work.adc[k], b = work.adc[pairs - k];
+        complex_t d = fft_rotate((complex_t){a.real - b.real, a.imag + b.imag}, w);
+        float r = a.real + b.real + d.imag;
+        float im = a.imag - b.imag - d.real;
+        float power = r * r + im * im;
+        fft_peak_t *p = &peaks[k * columns / pairs];
+        if (power > p->magnitude) *p = (fft_peak_t){power, k};
+        w = fft_rotate(w, step);
+    }
+    float gain = pairs / (scale * fft_window_gain(window, count));
+    for (unsigned x = 0; x < columns; ++x)
+        peaks[x].magnitude = local_sqrt(peaks[x].magnitude) * gain;
+    return n;
+}
+
 static void fft_compute_complex(const float *input_real, uint16_t count, uint8_t window_type,
                                 complex_t *data) {
-    float scale;
-
-    if (count < 2u || count > FFT_SIZE) {
-        count = FFT_SIZE;
-    }
+    if (count > FFT_SIZE) count = FFT_SIZE;
+    if (count < 4u) window_type = 3u;
     // Window only the real samples and keep amplitudes comparable to a full record.
-    scale = fft_window_gain(window_type, FFT_SIZE) / fft_window_gain(window_type, count);
+    float scale = count ? fft_window_gain(window_type, FFT_SIZE) / fft_window_gain(window_type, count) : 0;
+    float angle_step = count > 1u ? FFT_TWO_PI_RAD / (count - 1u) : 0;
 
     for (int i = 0; i < FFT_SIZE; i++) {
         uint8_t rev_idx = fft_bit_reverse((uint8_t)i);
-        float w = 0.0f;
-
+        float sample = 0.0f;
         if (i < count) {
-            float angle = (2.0f * 3.14159265f * (float)i) / (float)(count - 1u);
-
-            w = 1.0f;
-            if (window_type == 0) {
-                w = 0.5f * (1.0f - local_cos(angle));
-            } else if (window_type == 1) {
-                w = 0.54f - 0.46f * local_cos(angle);
-            } else if (window_type == 2) {
-                w = 0.42f - 0.5f * local_cos(angle) + 0.08f * local_cos(2.0f * angle);
-            }
-            w *= scale;
+            float w = window_type < 3u ? fft_window_weight(window_type, local_cos(i * angle_step)) : 1.0f;
+            sample = input_real[i] * (w * scale);
         }
-
-        data[rev_idx].real = input_real[i] * w;
-        data[rev_idx].imag = 0.0f;
+        data[rev_idx] = (complex_t){sample, 0.0f};
     }
 
     for (int size = 2; size <= FFT_SIZE; size <<= 1) {
@@ -172,11 +271,11 @@ static void fft_compute_complex(const float *input_real, uint16_t count, uint8_t
 
 void compute_fft(const float *input_real, uint16_t count, float *output_magnitude,
                  uint8_t window_type) {
-    fft_compute_complex(input_real, count, window_type, fft_work);
+    fft_compute_complex(input_real, count, window_type, work.bode);
 
     for (int i = 0; i < FFT_SIZE / 2; i++) {
-        float r = fft_work[i].real;
-        float im = fft_work[i].imag;
+        float r = work.bode[i].real;
+        float im = work.bode[i].imag;
         output_magnitude[i] = local_sqrt(r * r + im * im);
     }
 }
@@ -195,7 +294,7 @@ void compute_fft_bin(const float *input_real, uint16_t count, uint8_t window_typ
         return;
     }
 
-    fft_compute_complex(input_real, count, window_type, fft_work);
+    fft_compute_complex(input_real, count, window_type, work.bode);
 
     idx = bin;
     if (idx >= (uint16_t)(FFT_SIZE / 2)) {
@@ -206,8 +305,8 @@ void compute_fft_bin(const float *input_real, uint16_t count, uint8_t window_typ
     }
 
     {
-        float r = fft_work[idx].real;
-        float im = fft_work[idx].imag;
+        float r = work.bode[idx].real;
+        float im = work.bode[idx].imag;
         if (out_magnitude) {
             *out_magnitude = local_sqrt(r * r + im * im);
         }

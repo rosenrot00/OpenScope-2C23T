@@ -16,9 +16,15 @@ jobs:
       - name: Run host regression tests
         run: make test
       - name: Build release binaries
-        run: make release
+        id: firmware
+        run: |
+          make release
+          echo "version=$(make -s print-version)" >> "$GITHUB_OUTPUT"
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
           name: f2c23t-firmware
-          path: dist/*
+          path: |
+            dist/F2C23T-${{ steps.firmware.outputs.version }}-08008000.bin
+            dist/F2C23T-${{ steps.firmware.outputs.version }}-HW4.0-08007000.bin
+          if-no-files-found: error

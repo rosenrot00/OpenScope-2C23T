@@ -334,7 +334,7 @@ static void settings_clamp(settings_state_t *settings) {
     if (settings->scope_fft_src >= 5u) {
         settings->scope_fft_src = 0u;
     }
-    if (settings->scope_math_selected >= 6u ||
+    if (settings->scope_math_selected >= SETTINGS_SCOPE_ANALYSIS_ROWS ||
         (settings->scope_fft_src == 4u && settings->scope_math_selected >= 5u)) {
         settings->scope_math_selected = 0u; // Default to Row 0
     }
@@ -408,7 +408,11 @@ static void settings_clamp(settings_state_t *settings) {
         } else if (settings->scope_ch_pos[ch] > 120) {
             settings->scope_ch_pos[ch] = 120;
         }
-        settings->scope_measure_mask[ch] &= (uint8_t)((1u << SETTINGS_SCOPE_MEASURE_COUNT) - 1u);
+        settings->scope_measure_mask[ch] &= (1u << SETTINGS_SCOPE_MEASURE_COUNT) - 1u;
+        unsigned selected = 0;
+        for (unsigned i = 0; i < SETTINGS_SCOPE_MEASURE_COUNT; ++i)
+            if ((settings->scope_measure_mask[ch] & (1u << i)) && ++selected > SETTINGS_SCOPE_MAX_READOUTS)
+                settings->scope_measure_mask[ch] &= ~(1u << i);
         for (uint8_t range = 0; range < SETTINGS_SCOPE_RANGE_COUNT; ++range) {
             if (settings->scope_bias[ch][range] > 4095u) {
                 settings->scope_bias[ch][range] = SETTINGS_SCOPE_BIAS_DEFAULT;
@@ -562,7 +566,7 @@ static uint8_t settings_state_record_valid(uint32_t record, settings_state_t *se
         settings->scope_active_ch = (payload & (1u << 15)) ? 2u : 1u;
     } else if (type == SETTINGS_STATE_SCOPE_TRIGGER) {
         settings->scope_trigger_level = (uint8_t)(payload & 0xFFu);
-        settings->scope_measure_param = (uint8_t)((payload >> 8) & 0x07u);
+        settings->scope_measure_param = (uint8_t)((payload >> 8) & 0x0Fu);
     } else if (type == SETTINGS_STATE_SCOPE_CH0 || type == SETTINGS_STATE_SCOPE_CH1) {
         ch = type == SETTINGS_STATE_SCOPE_CH1 ? 1u : 0u;
         settings->scope_ch_enabled[ch] = (uint8_t)(payload & 0x01u);
@@ -571,8 +575,9 @@ static uint8_t settings_state_record_valid(uint32_t record, settings_state_t *se
         settings->scope_coupling_dc[ch] = (uint8_t)((payload >> 6) & 0x01u);
         settings->scope_ch_pos[ch] = settings_decode_pos((uint8_t)(payload >> 7));
     } else if (type == SETTINGS_STATE_SCOPE_MEASURE) {
-        settings->scope_measure_mask[0] = (uint8_t)(payload & 0x3Fu);
-        settings->scope_measure_mask[1] = (uint8_t)((payload >> 6) & 0x3Fu);
+        // Keep the original six bits per channel in place for older journals.
+        settings->scope_measure_mask[0] = (payload & 0x3Fu) | ((payload >> 6) & 0xC0u);
+        settings->scope_measure_mask[1] = ((payload >> 6) & 0x3Fu) | ((payload >> 8) & 0xC0u);
     } else if (type == SETTINGS_STATE_SIGGEN_CORE) {
         settings->siggen_wave = (uint8_t)(payload & 0x1Fu);
         settings->siggen_param = (uint8_t)((payload >> 5) & 0x03u);
@@ -612,6 +617,10 @@ static uint8_t settings_state_record_valid(uint32_t record, settings_state_t *se
         settings->siggen_sweep_mode = (uint8_t)(payload & 3u);
         settings->siggen_fm_mode    = (uint8_t)((payload >> 2) & 1u);
         settings->siggen_fm_source  = (uint8_t)((payload >> 3) & 3u);
+        // The only contiguous ten spare bits in the fixed-size state journal.
+        // Old versions wrote zeros here. Keep slot size, CRC and calibration intact.
+        for (unsigned i = 0; i < 2; ++i)
+            settings->scope_measure_mask[i] |= ((payload >> (5 + 5*i)) & 31u) << 8;
         return 1;
     } else if (type == SETTINGS_STATE_SIGGEN_SWEEP_MS_LO) {
         settings->siggen_sweep_ms = (settings->siggen_sweep_ms & 0xFFFF0000u) | payload;
@@ -665,7 +674,7 @@ static uint32_t *settings_encode_records(uint32_t *out, const settings_state_t *
     *out++ = settings_state_record(SETTINGS_STATE_SCOPE_CORE, payload);
 
     payload = (uint16_t)((settings->scope_trigger_level & 0xFFu) |
-                         ((settings->scope_measure_param & 0x07u) << 8));
+                         ((settings->scope_measure_param & 0x0Fu) << 8));
     *out++ = settings_state_record(SETTINGS_STATE_SCOPE_TRIGGER, payload);
 
     for (uint8_t ch = 0; ch < SETTINGS_SCOPE_CHANNEL_COUNT; ++ch) {
@@ -678,7 +687,9 @@ static uint32_t *settings_encode_records(uint32_t *out, const settings_state_t *
     }
 
     payload = (uint16_t)((settings->scope_measure_mask[0] & 0x3Fu) |
-                         ((settings->scope_measure_mask[1] & 0x3Fu) << 6));
+                         ((settings->scope_measure_mask[1] & 0x3Fu) << 6) |
+                         ((settings->scope_measure_mask[0] & 0xC0u) << 6) |
+                         ((settings->scope_measure_mask[1] & 0xC0u) << 8));
     *out++ = settings_state_record(SETTINGS_STATE_SCOPE_MEASURE, payload);
 
     payload = (uint16_t)((settings->siggen_wave & 0x1Fu) |
@@ -714,7 +725,9 @@ static uint32_t *settings_encode_records(uint32_t *out, const settings_state_t *
 
     payload = (uint16_t)((settings->siggen_sweep_mode & 3u) |
                          ((settings->siggen_fm_mode & 1u) << 2) |
-                         ((settings->siggen_fm_source & 3u) << 3));
+                         ((settings->siggen_fm_source & 3u) << 3) |
+                         (((settings->scope_measure_mask[0] >> 8) & 31u) << 5) |
+                         (((settings->scope_measure_mask[1] >> 8) & 31u) << 10));
     *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_FM, payload);
 
     *out++ = settings_state_record(SETTINGS_STATE_SIGGEN_SWEEP_MS_LO, (uint16_t)settings->siggen_sweep_ms);

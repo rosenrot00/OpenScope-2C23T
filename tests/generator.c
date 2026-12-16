@@ -47,11 +47,11 @@ boot_export_result_t usb_msc_export_bootloader(const char *version,
     return BOOT_EXPORT_OK;
 }
 
-void scope_hw_configure_channels(uint8_t tb, uint8_t r0, uint8_t r1,
+void scope_hw_configure_channels(scope_sampling_t plan, uint8_t r0, uint8_t r1,
                                  uint8_t dc0, uint8_t dc1, uint16_t dac0, uint16_t dac1, uint8_t timer_roll) {
     (void)timer_roll;
     (void)r0; (void)r1; (void)dc0; (void)dc1; (void)dac0; (void)dac1;
-    fpga_write_scope_timing(50000u + tb);
+    fpga_write_scope_timing(50000u + plan.timebase);
 }
 void scope_hw_arm(void) {}
 void scope_hw_set_offsets(uint16_t ch1_dac, uint16_t ch2_dac) { (void)ch1_dac; (void)ch2_dac; }
@@ -81,10 +81,8 @@ uint8_t scope_hw_read_capture(uint8_t *dst, uint16_t len, uint8_t tb) {
 uint8_t scope_hw_capture_point(uint8_t sample[2], uint8_t tb) {
     (void)sample; (void)tb; return 0;
 }
-uint8_t scope_hw_slow_snapshot(uint8_t *ch1, uint8_t *ch2, uint16_t max,
-                               uint8_t force, uint16_t *count, uint16_t *seq) {
-    (void)force;
-    (void)ch1; (void)ch2; (void)max; (void)count; (void)seq; return 0;
+uint8_t scope_hw_slow_take(scope_roll_point_t *point) {
+    (void)point; return 0;
 }
 
 uint8_t arb_file_count(void) { return available_files; }
@@ -320,6 +318,26 @@ static void test_bode_ownership(void) {
     assert(!bode_siggen_active && gen_running && !gen_deferred_apply);
     ui_tick(20);
     assert(timing_writes > writes);
+}
+
+static void test_generator_start(void) {
+    unsigned timing = timing_writes, uploads = buffer_writes;
+    uint32_t word = fpga_phase_increment(500000);
+    fpga_write_scope_timing(0x80000);
+    siggen_configure(1, SIGGEN_WAVE_SQUARE, 500000, 50, 33);
+    assert(buffer_writes == uploads + 1 && tuning_word == word && scope_span == 0x80000);
+    assert(timing_writes == timing + 2);
+    assert(tuning_at_buffer_write == (word | FPGA_DDS_HOLD_PHASE));
+    for (unsigned i = 0; i < FPGA_SAMPLE_COUNT; ++i)
+        assert(output_buffer[i] == (i < FPGA_SAMPLE_COUNT/2 ? 255 : 0));
+    timing = timing_writes;
+    siggen_configure(1, SIGGEN_WAVE_SQUARE, 500000, 50, 33);
+    assert(timing_writes == timing && buffer_writes == uploads + 1);
+    siggen_set_frequency(1000000);
+    assert(timing_writes == timing + 1 && tuning_word == fpga_phase_increment(1000000));
+    assert(buffer_writes == uploads + 1);
+    siggen_shutdown();
+    assert_zero_output();
 }
 
 static void test_sine_retune(void) {
@@ -1056,6 +1074,7 @@ int main(void) {
     assert_zero_output();
     siggen_shutdown();
     assert(buffer_writes == 1 && timing_writes == 1);
+    test_generator_start();
     test_mode_switches();
     test_generator_resumes_after_dmm();
     test_arbitrary_wave_focus();

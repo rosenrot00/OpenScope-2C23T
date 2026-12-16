@@ -99,7 +99,7 @@ static void scope_fill(void) {
         scope_capture_samples[i * 2u] = (uint8_t)(128.0 + 60.0 * __builtin_sin(t * 6.2831853));
         scope_capture_samples[i * 2u + 1u] = (uint8_t)(((i / 70u) & 1u) ? 150 : 106);
     }
-    scope_copy_capture_samples();
+    scope_publish_capture();
     scope_frame_valid = 1;
     ++scope_frame_id;
     for (uint8_t k = 0; k < 8u; ++k) {
@@ -113,6 +113,7 @@ static void scope_shot(const char *name) {
     ui.overlay = UI_OVERLAY_NONE;
     ui.chrome_visible = 0;
     scope_fill();
+    scope_refresh_readouts();
     draw_scope_immersive();
     if (ui.softkeys_ms || scope_any_menu_open()) {
         draw_softkeys();
@@ -144,6 +145,21 @@ static void shoot_battery_warnings(void) {
 static void shoot_scope_row_scenes(void) {
     ui.scope_measure_menu = 1; ui.scope_measure_menu_sel = SCOPE_MEASURE_MENU_VALUE;
     scope_shot("scope-row-measure");
+    uint16_t saved[2] = {scope_measure_mask[0], scope_measure_mask[1]};
+    uint8_t cursor = ui.scope_cursor_mode, param = scope_measure_param;
+    scope_measure_mask[0] = scope_measure_bit(SCOPE_MEASURE_AC_RMS) | scope_measure_bit(SCOPE_MEASURE_RISE) |
+                            scope_measure_bit(SCOPE_MEASURE_FALL);
+    scope_measure_mask[1] = scope_measure_bit(SCOPE_MEASURE_PERIOD) | scope_measure_bit(SCOPE_MEASURE_DUTY) |
+                            scope_measure_bit(SCOPE_MEASURE_HIGH) | scope_measure_bit(SCOPE_MEASURE_LOW);
+    scope_measure_param = SCOPE_MEASURE_AC_RMS;
+    scope_shot("scope-timing");
+    ui.scope_cursor_mode = SCOPE_CURSOR_TIME;
+    scope_measure_gate = MEAS_CURSORS;
+    ui.scope_measure_menu_sel = SCOPE_MEASURE_MENU_VISIBLE;
+    scope_shot("scope-gate");
+    scope_measure_mask[0] = saved[0]; scope_measure_mask[1] = saved[1];
+    ui.scope_cursor_mode = cursor; scope_measure_param = param;
+    scope_measure_gate = MEAS_RECORD;
     ui.scope_measure_menu = 0;
     ui.scope_trigger_menu = 1; ui.scope_param = scope_trigger_param_order[1];
     charging = 1; gen_running = 1; ui.running = 0;

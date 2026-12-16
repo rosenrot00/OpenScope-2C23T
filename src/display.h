@@ -27,9 +27,6 @@ void lcd_text_transparent(uint16_t x, uint16_t y, const char *text, uint16_t fg,
 void lcd_text_center(uint16_t x, uint16_t y, uint16_t w, const char *text, uint16_t fg, uint16_t bg, uint8_t scale);
 uint16_t lcd_text_width(const char *text, uint8_t scale);
 const uint16_t *lcd_framebuffer(void);
-#if LEGACY_RING_TRIGGER && SCOPE_RATE_PROBE
-uint32_t lcd_bench_pixel_count(void);
-#endif
 
 // Low-level hooks for gfx.c: during the collect pass a primitive only marks
 // its bounding box dirty; during the render pass it writes pixels.

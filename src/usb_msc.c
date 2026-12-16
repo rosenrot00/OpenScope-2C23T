@@ -129,9 +129,6 @@ static volatile uint8_t usb_configured;
 static volatile uint8_t usb_suspended;
 static uint16_t usb_last_frame;
 static uint32_t usb_last_frame_ticks;
-#if SCOPE_RATE_PROBE
-static volatile uint32_t diag_susp, diag_quiet, diag_rst, diag_charge;
-#endif
 static uint8_t usb_ready;
 
 static volatile enum MscState msc_state;
@@ -2310,13 +2307,6 @@ static void cdc_restore_usb_irq(uint32_t enabled) {
 }
 
 static void usb_link_poll(void) {
-#if SCOPE_RATE_PROBE
-    static uint8_t prev_charge;
-    if (prev_charge != battery_is_charging()) {
-        prev_charge = battery_is_charging();
-        ++diag_charge;
-    }
-#endif
     uint32_t enabled = cdc_pause_usb_irq();
     uint16_t frame = USB_FNR & 0x07FFu;
     uint32_t now = board_wall_cycles();
@@ -2325,9 +2315,6 @@ static void usb_link_poll(void) {
         usb_last_frame_ticks = now;
         usb_suspended = 0;
     } else if ((uint32_t)(now - usb_last_frame_ticks) >= USB_LINK_QUIET_CYCLES) {
-#if SCOPE_RATE_PROBE
-        if (!usb_suspended) ++diag_quiet;
-#endif
         // No VBUS input is available: an advancing SOF frame is our host link.
         // Preserve SET_CONFIGURATION so host suspend/resume does not lose it.
         usb_suspended = 1;
@@ -2558,35 +2545,6 @@ static void handle_cdc_rx_command(const char *cmd) {
                 break;
             }
         }
-#if SCOPE_RATE_PROBE
-#if LEGACY_RING_TRIGGER
-    } else if ((arg=cdc_match_prefix(cmd,"BENCH:RING?")) != 0 && cdc_command_end(arg)) {
-        extern void ui_scope_bench_ring(void);
-        ui_scope_bench_ring();
-    } else if ((arg = cdc_match_prefix(cmd, "BENCH:ORIGIN:")) != 0 &&
-               (*arg == '0' || *arg == '1') && cdc_command_end(arg+1)) {
-        extern void ui_scope_bench_origin(uint8_t ring);
-        ui_scope_bench_origin(*arg == '1');
-#endif
-    } else if ((arg = cdc_match_prefix(cmd, "BENCH:TRIG?")) != 0 && cdc_command_end(arg)) {
-        extern void ui_scope_bench_trigger(void);
-        ui_scope_bench_trigger();
-    } else if ((arg = cdc_match_prefix(cmd, "BENCH:LINK?")) != 0 && cdc_command_end(arg)) {
-        uint32_t vals[] = {TMR_CNT(TMR2_BASE), TMR_PR(TMR2_BASE), diag_susp, diag_quiet, diag_rst, diag_charge};
-        char line[96];
-        uint16_t n = 0;
-        for (const char *p = "$LINK"; *p; ++p) line[n++] = *p;
-        for (unsigned i = 0; i < sizeof(vals)/sizeof(vals[0]); ++i) {
-            line[n++] = ',';
-            n = cdc_append_u32(line, n, vals[i]);
-        }
-        line[n++] = '\r'; line[n++] = '\n';
-        usb_cdc_send_bytes((const uint8_t *)line, n);
-    } else if ((arg = cdc_match_prefix(cmd, "BENCH:RAW")) != 0 &&
-               (*arg == '1' || *arg == '2') && cdc_command_end(arg+1)) {
-        extern void ui_scope_bench_raw(uint8_t ch);
-        ui_scope_bench_raw((uint8_t)(*arg-'1'));
-#endif
     } else if ((arg = cdc_match_prefix(cmd, "SCOPE:FREQ?")) != 0 && cdc_command_end(arg)) {
         char line[34];
         uint16_t n = 0;
@@ -3062,17 +3020,11 @@ void USB_LP_CAN1_RX0_IRQHandler(void) {
     uint8_t budget = 8;
     while (budget-- && ((istr = USB_ISTR) & (USB_ISTR_CTR | USB_ISTR_RESET | USB_ISTR_SUSP | USB_ISTR_WKUP))) {
         if (istr & USB_ISTR_RESET) {
-#if SCOPE_RATE_PROBE
-            ++diag_rst;
-#endif
             USB_ISTR = (uint16_t)~USB_ISTR_RESET;
             usb_reset_core();
             continue;
         }
         if (istr & USB_ISTR_SUSP) {
-#if SCOPE_RATE_PROBE
-            ++diag_susp;
-#endif
             USB_ISTR = (uint16_t)~USB_ISTR_SUSP;
             usb_suspended = 1;
         }

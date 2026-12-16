@@ -36,8 +36,8 @@ uint8_t arb_file_count(void) { return 0; }
 const char *arb_file_name(uint8_t index) { (void)index; return ""; }
 // Mode switches touch the generator, scope and USB: no hardware on the host.
 void gpio_config_mask(uint32_t base, uint16_t mask, uint8_t cfg) { (void)base; (void)mask; (void)cfg; }
-void scope_hw_configure_channels(uint8_t timebase, uint8_t ch1_vdiv, uint8_t ch2_vdiv, uint8_t ch1_dc, uint8_t ch2_dc, uint16_t ch1_dac, uint16_t ch2_dac, uint8_t timer_roll) {
-    (void)timebase; (void)ch1_vdiv; (void)ch2_vdiv; (void)ch1_dc; (void)ch2_dc; (void)ch1_dac; (void)ch2_dac; (void)timer_roll;
+void scope_hw_configure_channels(scope_sampling_t plan, uint8_t ch1_vdiv, uint8_t ch2_vdiv, uint8_t ch1_dc, uint8_t ch2_dc, uint16_t ch1_dac, uint16_t ch2_dac, uint8_t timer_roll) {
+    (void)plan; (void)ch1_vdiv; (void)ch2_vdiv; (void)ch1_dc; (void)ch2_dc; (void)ch1_dac; (void)ch2_dac; (void)timer_roll;
 }
 void scope_hw_slow_start(uint8_t timebase) { (void)timebase; }
 void scope_hw_slow_stop(void) {}
@@ -62,6 +62,8 @@ static void render(ui_render_job_t job) {
     current_render_job = job;
     full_scene_clear = 0;
     memcpy(previous_frame, frame_buffer, sizeof(previous_frame));
+    if (ui.mode == UI_MODE_SCOPE && ui.overlay == UI_OVERLAY_NONE && job != UI_RENDER_BATTERY)
+        scope_refresh_readouts();
     if (dmm_prepare_render(job)) lcd_render(ui_render_dispatch, 0);
     else dirty_reset();
 
@@ -502,7 +504,7 @@ static void test_single_pixel_traces(void) {
 
 static void test_dense_trace(void) {
     scope_column_t cols[4];
-    scope_plot_window_t w = {100, 13, 0};
+    scope_plot_window_t w = {.start = 100, .count = 13};
     ui.scope_display = SCOPE_DISPLAY_YT;
     scope_frame_valid = 1;
     memset(scope_samples, 128, sizeof(scope_samples));
@@ -547,16 +549,10 @@ static unsigned check_scope_pixels(int partial) {
     return width;
 }
 
-// The hardware snapshot presents the ring in chronological order to the UI.
 static void append_roll_snapshot_point(uint8_t a, uint8_t b) {
-    if (scope_slow_roll_count == SCOPE_SLOW_ROLL_MAX_POINTS) {
-        --scope_slow_roll_count;
-        for (unsigned ch = 0; ch < 2; ++ch)
-            memmove(scope_slow_roll_raw[ch], scope_slow_roll_raw[ch] + 1, scope_slow_roll_count);
-    }
-    scope_slow_roll_raw[0][scope_slow_roll_count] = a;
-    scope_slow_roll_raw[1][scope_slow_roll_count++] = b;
+    roll_append(&roll_front, &(scope_roll_point_t){{a, b}, 0});
     ++scope_slow_roll_seq;
+    scope_slow_roll_update_stats();
 }
 
 static void test_roll_damage(void) {
@@ -576,7 +572,6 @@ static void test_roll_damage(void) {
     for (unsigned i = 0; i < SCOPE_SLOW_ROLL_MAX_POINTS + 27; ++i) {
         append_roll_snapshot_point(i % 31 ? 75 + i % 110 : 255, 170 - i % 85);
         if (i % 9 == 0 || i == SCOPE_SLOW_ROLL_MAX_POINTS - 1) {
-            scope_min_raw[0] = i % 2 ? 0 : 75;
             check_scope_pixels(i != 0);
         }
     }
@@ -601,7 +596,7 @@ static void test_roll_damage(void) {
     // A flat input still extends to the new point; it does not repaint the grid.
     ui.scope_timebase = SCOPE_TIMEBASE_COUNT - 1;
     scope_roll_display_offset = 0;
-    scope_slow_roll_count = 0;
+    scope_slow_roll_reset();
     append_roll_snapshot_point(128, 128);
     check_scope_pixels(0);
     append_roll_snapshot_point(128, 128);
@@ -631,14 +626,11 @@ static void test_roll_trigger_tag_follows_pills(void) {
     scope_measure_mask[0] = scope_measure_mask[1] =
         (uint8_t)(scope_measure_bit(SCOPE_MEASURE_VPP) | scope_measure_bit(SCOPE_MEASURE_VMAX) |
                   scope_measure_bit(SCOPE_MEASURE_VMIN));
-    scope_measure_hist_ready = 0; // values come straight from scope_min_raw/scope_max_raw
+    scope_measure_hist_ready = 0;
     ui.scope_trigger_mode = SCOPE_TRIGGER_AUTO;
     ui.scope_trigger_source = 1; // CH1
     ui.scope_trigger_level = SCOPE_TRIGGER_RAW_MIN; // lowest line: the tag hits the CH2 pills
-    scope_min_raw[0] = 100; scope_max_raw[0] = 120;
-    scope_min_raw[1] = 100; scope_max_raw[1] = 120;
-    scope_slow_roll_count = scope_slow_roll_seq = 0;
-    scope_roll_display_offset = 0;
+    scope_slow_roll_reset();
     scope_painted.valid = 0;
     for (unsigned i = 0; i < POINTS; ++i) {
         append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
@@ -647,8 +639,8 @@ static void test_roll_trigger_tag_follows_pills(void) {
     append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
     check_scope_pixels(1); // nothing but the new tail changes
 
-    scope_max_raw[1] = 255; // CH2 Vpp and Vmax become "CLIP": the pills get narrower
-    append_roll_snapshot_point(FLAT_RAW, FLAT_RAW);
+    append_roll_snapshot_point(FLAT_RAW, 255); // CH2 Vpp and Vmax become "CLIP".
+    assert(scope_levels[1].high_clip);
     ui_render_job(UI_RENDER_SCOPE_FRAME); // partial, or full if the fix falls back to one
     memcpy(previous_frame, frame_buffer, sizeof(previous_frame));
     lcd_render(ui_render_dispatch, 0); // reference: everything redrawn
@@ -660,7 +652,6 @@ static void test_roll_trigger_tag_follows_pills(void) {
         }
     }
     assert(!memcmp(previous_frame, frame_buffer, sizeof(previous_frame)));
-    scope_max_raw[1] = 120;
 }
 
 static void assert_measure_pill_rows(unsigned ch, unsigned top) {
@@ -782,6 +773,52 @@ static void setup_block_scope(void) {
     ui_render_job(UI_RENDER_MODE_CONTENT);
 }
 
+static void test_scope_readout_clock(void) {
+    setup_block_scope();
+    scope_measure_gate = MEAS_RECORD;
+    scope_readouts.delay_ms = 0;
+    scope_compute_stats();
+    scope_refresh_readouts();
+    const scope_readout_t *row = &scope_readouts.row[0][0];
+    assert(scope_readouts.count[0] == 1 && row->measure == SCOPE_MEASURE_VPP);
+    const char *value = row->value;
+    char before[sizeof(row->value)];
+    strcpy(before, value);
+    scope_samples[1000] = 170;
+    ++scope_frame_id;
+    scope_compute_stats();
+    assert(scope_readout_vpp(0) > 0); // Live measurements must not wait on the display.
+    scope_elapse_readouts(249);
+    scope_refresh_readouts();
+    assert(!strcmp(value, before) && !scope_readouts.changed[0] && scope_readouts.pending);
+    scope_elapse_readouts(1);
+    scope_refresh_readouts();
+    assert(strcmp(value, before) && scope_readouts.changed[0] && !scope_readouts.pending);
+    scope_samples[1000] = 128;
+    ++scope_frame_id;
+    scope_compute_stats();
+    ui.running = 0;
+    scope_refresh_readouts();
+    assert(!strcmp(value, before));
+    scope_elapse_readouts(1000);
+    assert(!scope_readouts.delay_ms);
+
+    // Reuse a row for a different measurement inside the refresh interval.
+    ui.running = 1;
+    scope_refresh_readouts();
+    scope_measure_mask[0] = scope_measure_bit(SCOPE_MEASURE_FREQ) | scope_measure_bit(SCOPE_MEASURE_FALL);
+    scope_ch_enabled[1] = 0;
+    scope_refresh_readouts();
+    assert(scope_readouts.layout_changed && scope_readouts.count[0] == 2);
+    assert(scope_readouts.count[1] == 0 && !scope_readouts.widest[1]);
+    assert(row->measure == SCOPE_MEASURE_FREQ && row[1].measure == SCOPE_MEASURE_FALL);
+    assert(row->width == scope_pill_width("Freq", row->value));
+    assert(row[1].width == scope_pill_width("Fall", row[1].value));
+    assert(scope_readouts.widest[0] == (row->width > row[1].width ? row->width : row[1].width));
+    scope_refresh_readouts();
+    assert(!scope_readouts.layout_changed && !scope_readouts.changed[0]);
+}
+
 static void test_block_damage(void) {
     setup_block_scope();
     scope_compute_stats();
@@ -813,6 +850,9 @@ static void test_fft_history_per_capture(void) {
     scope_fft_display = 0;
     ui_render_job(UI_RENDER_SCOPE_FRAME);
     unsigned peak = fft_result.peak;
+    assert(fft_result.size >= scope_visible_sample_count() && fft_result.size <= FFT_ADC_MAX);
+    assert(fft_result.peak_bin == fft_result.size / 16u);
+    assert(fft_result.peak_label_hz == (uint32_t)(62500000.0f / scope_sample_interval_ns() + 0.5f));
     float ref = fft_history[peak];
     assert(ref > 0);
     scope_fft_display = 1;
@@ -853,6 +893,7 @@ int main(void) {
     test_scope_measure_softkey_layout();
     test_scope_status_scale();
     test_block_damage();
+    test_scope_readout_clock();
     test_fft_history_per_capture();
     printf("UI rendering: bars, headers, trigger, roll pixel equivalence and dirty coverage passed (HW4=%d)\n", HW_TARGET_HW40);
     return 0;
